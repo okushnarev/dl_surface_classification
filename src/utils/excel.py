@@ -8,6 +8,10 @@ from sklearn.metrics import classification_report
 from src.data.manipulation import align_dfs, match_original_indices
 from src.utils.paths import ProjectPaths
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 
 class Style:
     def __init__(self, base_style: dict[str, Any] = None):
@@ -178,10 +182,10 @@ def extract_stats_from_results(
         accuracy = _df['is_correct'].mean()
         ds_row = meta['feature_set'] + (f"_{meta['filter_type']}" if n_filters > 1 else '')
         main_df_rows.append({
-            'Net':      meta['net'],
-            'Feature set':  ds_row,
-            'Accuracy': accuracy,
-            'Stats':    f'=HYPERLINK("#{exp_name}!A1", "Link")'
+            'Net':         meta['net'],
+            'Feature set': ds_row,
+            'Accuracy':    accuracy,
+            'Stats':       f'=HYPERLINK("#{exp_name}!A1", "Link")'
         })
 
         stats = classification_report(_df['surf'], _df['prediction'], output_dict=True)
@@ -233,6 +237,9 @@ def find_better_values(
     :param index_col: Name of the column to use as index for alignment
     :returns: List of (row, column) integer indices where df exceeds baseline
     """
+    if baseline_df is None:
+        logger.warning('Baseline dataframe is None, returning empty indices')
+        return []
     _df, _baseline_df = align_dfs((df, baseline_df), index_col)
     compare_df = _df > _baseline_df
     better_stats_idx = compare_df.stack()[compare_df.stack()].index.tolist()
