@@ -88,6 +88,10 @@ def main():
             }
         ).reset_index()
         df = df.merge(metrics_dfs[0][key][['Surface', 'Back to main']], on='Surface', how='left')
+        surf_idx = [idx for idx, x in enumerate(df['Surface'].tolist()) if not ' avg' in x]
+        stats_idx = [idx for idx, x in enumerate(df['Surface'].tolist()) if ' avg' in x]
+        new_idx = surf_idx + stats_idx
+        df = df.reindex(new_idx)
         metrics_df_stats[key] = df
 
     baseline_accuracy_value, baseline_stats_df = parse_baseline(baseline_path)
