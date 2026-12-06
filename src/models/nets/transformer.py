@@ -15,6 +15,7 @@ class Transformer(nn.Module):
                  input_dim: int,
                  encoder_layers: list[MLPLayerConfig],
                  embedding_dim: int,
+                 dim_feedforward: int,
                  num_transformer_heads: int,
                  num_transformer_layers: int,
                  classification_layers: list[MLPLayerConfig],
@@ -23,6 +24,7 @@ class Transformer(nn.Module):
 
         self.input_dim = input_dim
         self.embedding_dim = embedding_dim
+        self.dim_feedforward = dim_feedforward
         self.num_classes = num_classes
 
         # Encoder
@@ -37,6 +39,7 @@ class Transformer(nn.Module):
         # Transformer
         transformer_layer = nn.TransformerEncoderLayer(
             d_model=embedding_dim,
+            dim_feedforward=dim_feedforward,
             nhead=num_transformer_heads,
             batch_first=True,
             dropout=0.2
@@ -96,6 +99,16 @@ def prep_cfg(cfg_path: Path, input_dim: int, num_classes: int, sequence_length: 
             encoder_dims = [config[f'encoder_dim_{idx}'] for idx in range(encoder_n_layers)]
             embedding_dim = config['embedding_dim']
 
+        dim_ff_factor = config.get('dim_ff_factor', None)
+        if dim_ff_factor is None:
+            dim_feedforward = 2048
+        elif dim_ff_factor == 0:
+            dim_feedforward = embedding_dim
+        elif dim_ff_factor < 0:
+            dim_feedforward = embedding_dim // -dim_ff_factor
+        else:
+            dim_feedforward = embedding_dim * dim_ff_factor
+
         encoder_layers = [MLPLayerConfig(out_dim=d, dropout=dropout) for d in encoder_dims]
 
         classification_n_layers = config['classification_n_layers']
@@ -117,6 +130,7 @@ def prep_cfg(cfg_path: Path, input_dim: int, num_classes: int, sequence_length: 
     else:
         # Defaluts
         embedding_dim = 32
+        dim_feedforward = 2048
         num_transformer_heads = 1
         num_transformer_layers = 1
 
@@ -138,6 +152,7 @@ def prep_cfg(cfg_path: Path, input_dim: int, num_classes: int, sequence_length: 
             input_dim=input_dim,
             encoder_layers=encoder_layers,
             embedding_dim=embedding_dim,
+            dim_feedforward=dim_feedforward,
             num_transformer_heads=num_transformer_heads,
             num_transformer_layers=num_transformer_layers,
             classification_layers=classification_layers,
@@ -166,6 +181,14 @@ def get_optuna_params(trial):
 
     # Embedding dim
     embedding_dim = encoder_dims[-1]
+
+    dim_ff_factor = trial.suggest_int('dim_ff_factor', low=-3, high=3)
+    if dim_ff_factor == 0:
+        dim_feedforward = embedding_dim
+    elif dim_ff_factor < 0:
+        dim_feedforward = embedding_dim // -dim_ff_factor
+    else:
+        dim_feedforward = embedding_dim * dim_ff_factor
 
     # Classification Head
     classification_n_layers = trial.suggest_int('classification_n_layers', 1, 2)
