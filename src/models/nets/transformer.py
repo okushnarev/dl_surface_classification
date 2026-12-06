@@ -201,6 +201,7 @@ def get_optuna_params(trial):
     return dict(
         encoder_layers=encoder_layers,
         embedding_dim=embedding_dim,
+        dim_feedforward=dim_feedforward,
         num_transformer_heads=num_transformer_heads,
         num_transformer_layers=num_transformer_layers,
         classification_layers=classification_layers,
