@@ -101,6 +101,12 @@ class ProjectPaths:
         """
         return cls._ROOT / 'tables' / config_name / ckpt_path
 
+    @classmethod
+    def get_optuna_log_dir(cls, model_name: str, config_name: str) -> Path:
+        _p = cls._ROOT / 'optuna_logs' / model_name / config_name
+        _p.mkdir(exist_ok=True, parents=True)
+        return _p
+
 
 if __name__ == '__main__':
     print(ProjectPaths.get_root())

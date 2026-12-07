@@ -38,6 +38,8 @@ def add_optimizer_args(parent_parser: argparse.ArgumentParser):
     group.add_argument('--filter', type=str, default='no_filter')
     group.add_argument('--feature_set', type=str, default='type_1')
     group.add_argument('--use_cuda', action='store_true')
+    group.add_argument('--resume', action='store_true')
+
 
     return parent_parser
 
@@ -231,12 +233,18 @@ def run_optimization(args):
     )
 
     # Initialize and run the Optuna study
+    name = args.exp_name if args.exp_name else f'{args.filter}_{args.feature_set}'
+    optuna_log_dir = ProjectPaths.get_optuna_log_dir(args.nn_name, args.config_name)
+    storage_db = f'sqlite:///{optuna_log_dir}/{name}.db'
     study = optuna.create_study(
         direction='minimize',
         pruner=optuna.pruners.HyperbandPruner(
             min_resource=3,
             max_resource=args.epochs,
-        )
+        ),
+        storage=storage_db,
+        study_name=name,
+        load_if_exists=args.resume,
     )
 
     study.optimize(
@@ -283,7 +291,6 @@ def run_optimization(args):
         save_path = Path(args.output_file)
     else:
         # Auto-generate path based on conventions if no explicit output provided
-        name = args.exp_name if args.exp_name else f'{args.filter}_{args.feature_set}'
         save_path = ProjectPaths.get_params_path(args.nn_name, args.config_name, name)
 
     # Ensure the directory exists
