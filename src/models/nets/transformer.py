@@ -9,7 +9,7 @@ from src.modules.positional_encoder import PositionalEncoding
 
 
 class Transformer(nn.Module):
-    max_dim_size = 256
+    max_dim_size = 4096
 
     def __init__(self,
                  input_dim: int,
@@ -173,8 +173,8 @@ def get_optuna_params(trial):
     num_transformer_layers = trial.suggest_int('num_transformer_layers', low=1, high=2)
 
     # Encoder Head
-    encoder_n_layers = trial.suggest_int('encoder_n_layers', 1, 2)
-    encoder_initial_dim = 2 ** trial.suggest_int('encoder_initial_dim_pow', low=2, high=8)
+    encoder_n_layers = trial.suggest_int('encoder_n_layers', 1, 4)
+    encoder_initial_dim = 2 ** trial.suggest_int('encoder_initial_dim_pow', low=2, high=10)
     encoder_expand_factor = 2 ** trial.suggest_int('encoder_expand_factor_pow', low=0, high=2)
     encoder_dims = build_funnel_dims(encoder_initial_dim, encoder_n_layers, encoder_expand_factor, top=max_dim_size)
     encoder_layers = [MLPLayerConfig(out_dim=d, dropout=dropout) for d in encoder_dims]
@@ -191,8 +191,8 @@ def get_optuna_params(trial):
         dim_feedforward = embedding_dim * dim_ff_factor
 
     # Classification Head
-    classification_n_layers = trial.suggest_int('classification_n_layers', 1, 2)
-    classification_initial_dim = 2 ** trial.suggest_int('classification_initial_dim_pow', low=6, high=8)
+    classification_n_layers = trial.suggest_int('classification_n_layers', 1, 4)
+    classification_initial_dim = 2 ** trial.suggest_int('classification_initial_dim_pow', low=6, high=12)
     classification_expand_factor = 2 ** trial.suggest_int('classification_expand_factor_pow', low=-2, high=0)
     classification_dims = build_funnel_dims(classification_initial_dim, classification_n_layers,
                                             classification_expand_factor, silent=True, top=max_dim_size)

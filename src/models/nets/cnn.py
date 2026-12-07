@@ -120,14 +120,14 @@ def prep_cfg(cfg_path: Path, input_dim: int, num_classes: int, sequence_length: 
 def get_optuna_params(trial):
     dropout = 0.2
 
-    cnn_n_layers = trial.suggest_int('cnn_n_layers', 1, 3)
-    cnn_initial_dim = 2 ** trial.suggest_int('cnn_initial_dim_pow', low=2, high=5)
+    cnn_n_layers = trial.suggest_int('cnn_n_layers', 1, 4)
+    cnn_initial_dim = 2 ** trial.suggest_int('cnn_initial_dim_pow', low=2, high=10)
     cnn_expand_factor = 2 ** trial.suggest_int('cnn_expand_factor_pow', low=0, high=2)
     cnn_channels = build_funnel_dims(cnn_initial_dim, cnn_n_layers, cnn_expand_factor)
     cnn_configs = [CNNLayerConfig(out_channels=ch, kernel_size=3) for ch in cnn_channels]
 
     mlp_n_layers = trial.suggest_int('mlp_n_layers', 1, 4)
-    mlp_initial_dim = 2 ** trial.suggest_int('mlp_initial_dim_pow', low=6, high=10)
+    mlp_initial_dim = 2 ** trial.suggest_int('mlp_initial_dim_pow', low=6, high=12)
     mlp_expand_factor = 2 ** trial.suggest_int('mlp_expand_factor_pow', low=-2, high=0)
     mlp_dims = build_funnel_dims(mlp_initial_dim, mlp_n_layers, mlp_expand_factor, silent=True)
 
