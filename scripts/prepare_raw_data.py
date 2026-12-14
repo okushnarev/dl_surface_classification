@@ -67,7 +67,7 @@ def main():
 
     df_train.to_csv(output_path / 'train.csv', index=False)
     df_test.to_csv(output_path / 'test.csv', index=False)
-    df_test.to_csv(output_path / 'val.csv', index=False)
+    df_val.to_csv(output_path / 'val.csv', index=False)
     df_proxy.to_csv(output_path / 'proxy.csv', index=False)
 
 
