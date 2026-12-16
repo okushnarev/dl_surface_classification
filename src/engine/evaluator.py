@@ -98,7 +98,7 @@ def run_inference(
     model.eval()
 
     all_predictions = []
-    with torch.no_grad():
+    with torch.inference_mode():
         for seqs, _ in loader:
             seqs = seqs.to(device)
 
