@@ -108,6 +108,15 @@ class SmartExperimentSplitter:
     :param cache_dir: Directory containing the reusable block assignment.
     :param split_map: Optional existing block-assignment dataframe or CSV path.
     :param ignore_cache: Ignore and clean the managed cache before recomputing.
+    :param proxy_floor_c: Minimum number of proxy segments per class.
+    :param proxy_cap_exp: Maximum experiment contribution as a share of class budget.
+    :param proxy_candidate_sample: Maximum candidate units evaluated per herding step.
+    :param proxy_dyn_weight: Weight of ACF and PSD differences in proxy herding.
+    :param proxy_curve_points: Number of curve points retained for proxy herding.
+    :param proxy_rff_dim: RFF dimension for proxy selection; defaults to ``rff_dim``.
+    :param proxy_mmd_multiplier: Allowed MMD² multiplier relative to the 30% proxy.
+    :param proxy_plateau_tolerance: Relative MMD² improvement below which
+        the curve is considered flat.
     """
 
     def __init__(
@@ -160,6 +169,14 @@ class SmartExperimentSplitter:
             cache_dir: str | Path | None = None,
             split_map: pd.DataFrame | str | Path | None = None,
             ignore_cache: bool = False,
+            proxy_floor_c: int = 30,
+            proxy_cap_exp: float = 0.15,
+            proxy_candidate_sample: int = 2000,
+            proxy_dyn_weight: float = 3.0,
+            proxy_curve_points: int = 128,
+            proxy_rff_dim: int | None = None,
+            proxy_mmd_multiplier: float = 1.5,
+            proxy_plateau_tolerance: float = 0.02,
     ) -> None:
         if dataframe.empty:
             raise ValueError('dataframe must not be empty')
@@ -297,6 +314,23 @@ class SmartExperimentSplitter:
         self.cache_dir = Path(cache_dir) if cache_dir is not None else self.report_dir
         self.split_map = split_map
         self.ignore_cache = ignore_cache
+        self.proxy_floor_c = proxy_floor_c
+        self.proxy_cap_exp = proxy_cap_exp
+        self.proxy_candidate_sample = proxy_candidate_sample
+        self.proxy_dyn_weight = proxy_dyn_weight
+        self.proxy_curve_points = proxy_curve_points
+        self.proxy_rff_dim = rff_dim if proxy_rff_dim is None else proxy_rff_dim
+        self.proxy_mmd_multiplier = proxy_mmd_multiplier
+        self.proxy_plateau_tolerance = proxy_plateau_tolerance
+
+        if proxy_floor_c < 0 or not 0 < proxy_cap_exp <= 1:
+            raise ValueError('Invalid proxy class floor or experiment cap')
+        if proxy_candidate_sample < 1 or proxy_curve_points < 2 or self.proxy_rff_dim < 1:
+            raise ValueError('Invalid proxy sampling configuration')
+        if proxy_dyn_weight < 0 or proxy_mmd_multiplier <= 0:
+            raise ValueError('Proxy weights and MMD multiplier must be positive')
+        if not 0 <= proxy_plateau_tolerance < 1:
+            raise ValueError('proxy_plateau_tolerance must be in [0, 1)')
         if plot_lib not in {None, 'plotly', 'matplotlib'}:
             raise ValueError("plot_lib must be None, 'plotly' or 'matplotlib'")
 
@@ -319,6 +353,11 @@ class SmartExperimentSplitter:
         self.split_dataframes_ = None
         self.cache_hit_ = False
         self.dataset_fingerprint_ = None
+        self.proxy_segment_ids = None
+        self.proxy_metadata_ = None
+        self.proxy_scaler_ = None
+        self.proxy_pca_ = None
+        self._features_ready = False
         self._segment_row_positions = None
         self._segment_source_positions = None
 
@@ -2449,6 +2488,54 @@ class SmartExperimentSplitter:
     # Clean model datasets and user-facing orchestration
     # ------------------------------------------------------------------
 
+    def _reset_run_state(self) -> None:
+        """Reset derived state before segmenting the input again."""
+        self._segmented = None
+        self.segment_table = None
+        self.block_table = None
+        self.assignment = None
+        self.segment_split = None
+        self.reports_ = None
+        self.split_dataframes_ = None
+        self._features_ready = False
+        self._segment_row_positions = None
+        self._segment_source_positions = None
+        self.cache_hit_ = False
+        self.proxy_segment_ids = None
+        self.proxy_metadata_ = None
+        self.proxy_quality_report_ = None
+        self.proxy_class_share_report_ = None
+        self.proxy_budget_report_ = None
+        self.default_proxy_fraction_ = None
+        self.proxy_plateau_fraction_ = None
+        for name in (
+                '_proxy_space_ready', 'proxy_train_positions_', 'proxy_train_segment_ids_',
+                'proxy_scaler_', 'proxy_pca_', 'proxy_feature_mask_', 'proxy_rff_bandwidth_',
+                'proxy_scaled_train_',
+                'proxy_full_acf_var_', 'proxy_full_psd_var_',
+                'proxy_train_uid_to_pos_', 'proxy_train_labels_', 'proxy_class_labels_',
+                'proxy_train_experiments_', 'proxy_experiment_labels_',
+                'proxy_train_block_uids_', 'proxy_Z_train_', 'proxy_omega_',
+                'proxy_phase_', 'proxy_acf_indices_',
+                'proxy_psd_indices_', 'proxy_acf_dyn_scale_', 'proxy_psd_dyn_scale_',
+                'proxy_phi_normalization_',
+                'proxy_class_phi_means_', 'proxy_class_dyn_means_',
+                'proxy_full_phi_mean_', 'proxy_full_dyn_mean_', 'proxy_full_acf_mean_',
+                'proxy_full_psd_mean_', 'proxy_train_uid_to_pos_',
+                'proxy_fraction_', 'proxy_method_', 'proxy_unit_', 'proxy_selected_positions_',
+                'proxy_reference_fraction_', 'proxy_reference_mmd2_',
+        ):
+            if hasattr(self, name):
+                delattr(self, name)
+        for name in (
+                'segment_features', 'segment_feature_names', 'segment_acf',
+                'segment_log_psd', 'scaled_features', 'Z', 'Phi', 'Sz', 'Sz2',
+                'ACFsum', 'PSDsum', 'block_vectors', 'block_class', 'block_cluster',
+                'block_experiment', 'final_assignment_', 'final_terms_',
+        ):
+            if hasattr(self, name):
+                delattr(self, name)
+
     def _build_clean_splits(self) -> dict[str, pd.DataFrame]:
         """Create model-ready split dataframes without proxy columns."""
         output_cols = list(dict.fromkeys(
@@ -2531,6 +2618,856 @@ class SmartExperimentSplitter:
     def fit_transform(self) -> dict[str, pd.DataFrame]:
         """Alias for :meth:`split`."""
         return self.split()
+
+    # ------------------------------------------------------------------
+    # Training-only proxy construction and quality assessment
+    # ------------------------------------------------------------------
+
+    def _prepare_proxy_space(self) -> None:
+        """Refit the design scaler and optional PCA using train segments only."""
+        if self.final_assignment_ is None or self.segment_table is None:
+            raise RuntimeError('Run split before constructing a training proxy')
+        if not getattr(self, '_features_ready', False):
+            self.logger.info('Preparing segment features for train-only proxy assessment')
+            self._extract_features()
+
+        segment_blocks = self.segment_table['block_uid'].to_numpy(dtype=np.int64)
+        train_positions = np.flatnonzero(
+            self.final_assignment_[segment_blocks] == self.train_idx
+        )
+        if not len(train_positions):
+            raise ValueError('The train split contains no complete segments')
+
+        raw_train = self.segment_features[train_positions]
+        mask = raw_train.var(axis=0) >= 1e-8
+        if not mask.any():
+            raise ValueError('All train-only proxy features have near-zero variance')
+
+        scaler = StandardScaler()
+        scaled = scaler.fit_transform(raw_train[:, mask])
+        pca = None
+        if self.use_pca and min(scaled.shape) >= 2:
+            n_components = min(self.pca_max, scaled.shape[0], scaled.shape[1])
+            pca = PCA(
+                n_components=n_components,
+                svd_solver='full',
+                random_state=self.random_state,
+            )
+            transformed = pca.fit_transform(scaled)
+            n_keep = min(
+                int(np.searchsorted(
+                    np.cumsum(pca.explained_variance_ratio_), self.pca_variance
+                ) + 1),
+                n_components,
+            )
+            proxy_z = transformed[:, :n_keep]
+        else:
+            proxy_z = scaled
+
+        rng = np.random.default_rng(self.random_state + 31_415)
+        if self.rff_bandwidth is None:
+            sample = proxy_z[rng.choice(
+                len(proxy_z), size=min(self.rff_sample_size, len(proxy_z)), replace=False
+            )]
+            if len(sample) > 1:
+                n_pairs = min(20_000, max(2_000, len(sample) * 4))
+                left = rng.integers(0, len(sample), size=n_pairs)
+                right = rng.integers(0, len(sample), size=n_pairs)
+                distances = np.linalg.norm(sample[left] - sample[right], axis=1)
+                distances = distances[distances > 0]
+                bandwidth = float(np.median(distances)) if distances.size else 1.0
+            else:
+                bandwidth = 1.0
+        else:
+            bandwidth = float(self.rff_bandwidth)
+
+        self.proxy_omega_ = rng.normal(
+            0.0, 1.0 / bandwidth, size=(proxy_z.shape[1], self.proxy_rff_dim)
+        )
+        self.proxy_phase_ = rng.uniform(0.0, 2 * np.pi, size=self.proxy_rff_dim)
+        self.proxy_phi_normalization_ = np.sqrt(2.0 / self.proxy_rff_dim)
+
+        table = self.segment_table.iloc[train_positions]
+        class_ids, class_labels = pd.factorize(table['label'], sort=False)
+        experiment_index = pd.MultiIndex.from_frame(table[self.group_cols])
+        experiment_ids, experiment_labels = experiment_index.factorize(sort=False)
+
+        self.proxy_train_positions_ = train_positions
+        self.proxy_train_segment_ids_ = table['segment_uid'].to_numpy(dtype=np.int64)
+        self.proxy_train_uid_to_pos_ = {
+            int(uid): pos for pos, uid in enumerate(self.proxy_train_segment_ids_)
+        }
+        self.proxy_train_labels_ = class_ids.astype(np.int64)
+        self.proxy_class_labels_ = class_labels
+        self.proxy_train_experiments_ = experiment_ids.astype(np.int64)
+        self.proxy_experiment_labels_ = experiment_labels
+        self.proxy_train_block_uids_ = table['block_uid'].to_numpy(dtype=np.int64)
+        self.proxy_Z_train_ = proxy_z
+        self.proxy_scaled_train_ = scaled
+        self.proxy_scaler_ = scaler
+        self.proxy_pca_ = pca
+        self.proxy_feature_mask_ = mask
+        self.proxy_rff_bandwidth_ = bandwidth
+
+        self.proxy_acf_indices_ = np.linspace(
+            0, self.segment_acf.shape[-1] - 1,
+            min(self.proxy_curve_points, self.segment_acf.shape[-1]),
+            dtype=np.int64,
+        )
+        self.proxy_psd_indices_ = np.linspace(
+            0, self.segment_log_psd.shape[-1] - 1,
+            min(self.proxy_curve_points, self.segment_log_psd.shape[-1]),
+            dtype=np.int64,
+        )
+        acf_sum = np.zeros(self.segment_acf.shape[1:], dtype=np.float64)
+        psd_sum = np.zeros(self.segment_log_psd.shape[1:], dtype=np.float64)
+        acf_curve_sum = np.zeros(self.segment_acf.shape[1] * len(self.proxy_acf_indices_))
+        psd_curve_sum = np.zeros(self.segment_log_psd.shape[1] * len(self.proxy_psd_indices_))
+        acf_curve_sq_sum = 0.0
+        psd_curve_sq_sum = 0.0
+        acf_curve_count = 0
+        psd_curve_count = 0
+
+        for start in tqdm(range(0, len(train_positions), 2048), desc='Proxy dynamics reference'):
+            absolute = train_positions[start:start + 2048]
+            acf_batch = self.segment_acf[absolute]
+            psd_batch = self.segment_log_psd[absolute]
+            acf_sum += acf_batch.sum(axis=0)
+            psd_sum += psd_batch.sum(axis=0)
+            acf_curve = acf_batch[..., self.proxy_acf_indices_].reshape(len(absolute), -1)
+            psd_curve = psd_batch[..., self.proxy_psd_indices_].reshape(len(absolute), -1)
+            acf_curve_sum += acf_curve.sum(axis=0)
+            psd_curve_sum += psd_curve.sum(axis=0)
+            acf_curve_sq_sum += float(np.square(acf_curve).sum())
+            psd_curve_sq_sum += float(np.square(psd_curve).sum())
+            acf_curve_count += acf_curve.size
+            psd_curve_count += psd_curve.size
+
+        self.proxy_full_acf_mean_ = acf_sum / len(train_positions)
+        self.proxy_full_psd_mean_ = psd_sum / len(train_positions)
+        acf_curve_mean = acf_curve_sum / len(train_positions)
+        psd_curve_mean = psd_curve_sum / len(train_positions)
+        acf_global_var = max(
+            acf_curve_sq_sum / acf_curve_count
+            - float(np.mean(acf_curve_mean ** 2)),
+            1e-8,
+        )
+        psd_global_var = max(
+            psd_curve_sq_sum / psd_curve_count
+            - float(np.mean(psd_curve_mean ** 2)),
+            1e-8,
+        )
+        self.proxy_acf_dyn_scale_ = np.sqrt(acf_global_var)
+        self.proxy_psd_dyn_scale_ = np.sqrt(psd_global_var)
+        self.proxy_full_dyn_mean_ = np.concatenate([
+            acf_curve_mean / self.proxy_acf_dyn_scale_,
+            psd_curve_mean / self.proxy_psd_dyn_scale_,
+        ])
+        self.proxy_full_acf_var_ = max(float(np.var(self.proxy_full_acf_mean_)), 1e-8)
+        self.proxy_full_psd_var_ = max(float(np.var(self.proxy_full_psd_mean_)), 1e-8)
+
+        self.proxy_class_phi_means_ = {}
+        self.proxy_class_dyn_means_ = {}
+        self.logger.info('Computing class reference means for proxy herding')
+        for class_id in tqdm(range(len(class_labels)), desc='Proxy class references'):
+            positions = np.flatnonzero(self.proxy_train_labels_ == class_id)
+            phi_mean, dyn_mean = self._proxy_feature_means(positions)
+            self.proxy_class_phi_means_[class_id] = phi_mean
+            self.proxy_class_dyn_means_[class_id] = dyn_mean
+
+        self.proxy_full_phi_mean_ = np.average(
+            np.asarray(list(self.proxy_class_phi_means_.values())),
+            axis=0,
+            weights=np.asarray([
+                np.sum(self.proxy_train_labels_ == class_id)
+                for class_id in range(len(class_labels))
+            ]),
+        )
+        self._proxy_space_ready = True
+        self.logger.info(
+            'Train-only proxy space ready: %d segments, %d classes, %d embedding dimensions',
+            len(train_positions), len(class_labels), proxy_z.shape[1],
+        )
+
+    def _proxy_phi_for_positions(self, positions: np.ndarray) -> np.ndarray:
+        """Generate RFF values for train-local segment positions."""
+        return np.cos(
+            self.proxy_Z_train_[positions] @ self.proxy_omega_ + self.proxy_phase_
+        ) * self.proxy_phi_normalization_
+
+    def _proxy_dynamics_for_positions(self, positions: np.ndarray) -> np.ndarray:
+        """Return downsampled, variance-scaled ACF and PSD curves."""
+        absolute = self.proxy_train_positions_[positions]
+        acf = self.segment_acf[absolute][..., self.proxy_acf_indices_].reshape(len(positions), -1)
+        psd = self.segment_log_psd[absolute][..., self.proxy_psd_indices_].reshape(
+            len(positions), -1
+        )
+        return np.concatenate([
+            acf / self.proxy_acf_dyn_scale_,
+            psd / self.proxy_psd_dyn_scale_,
+        ], axis=1)
+
+    def _proxy_feature_means(
+            self,
+            positions: np.ndarray,
+            weights: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Compute weighted RFF and dynamics means in bounded-memory batches."""
+        total_weight = 0.0
+        phi_sum = np.zeros(self.proxy_rff_dim, dtype=np.float64)
+        dyn_sum = None
+        batch_size = 2048
+        for start in range(0, len(positions), batch_size):
+            batch_positions = positions[start:start + batch_size]
+            batch_weights = (
+                np.ones(len(batch_positions), dtype=np.float64)
+                if weights is None else weights[start:start + batch_size]
+            )
+            phi = self._proxy_phi_for_positions(batch_positions)
+            dynamics = self._proxy_dynamics_for_positions(batch_positions)
+            phi_sum += np.sum(phi * batch_weights[:, None], axis=0)
+            batch_dyn_sum = np.sum(dynamics * batch_weights[:, None], axis=0)
+            if dyn_sum is None:
+                dyn_sum = np.zeros_like(batch_dyn_sum)
+            dyn_sum += batch_dyn_sum
+            total_weight += float(batch_weights.sum())
+        if total_weight <= 0 or dyn_sum is None:
+            raise ValueError('Cannot calculate proxy means for an empty selection')
+        return phi_sum / total_weight, dyn_sum / total_weight
+
+    def _proxy_curve_means(
+            self,
+            positions: np.ndarray,
+            weights: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Compute weighted full-resolution ACF and PSD means in batches."""
+        acf_sum = np.zeros(self.segment_acf.shape[1:], dtype=np.float64)
+        psd_sum = np.zeros(self.segment_log_psd.shape[1:], dtype=np.float64)
+        total_weight = 0.0
+        for start in range(0, len(positions), 2048):
+            batch = positions[start:start + 2048]
+            absolute = self.proxy_train_positions_[batch]
+            batch_weights = (
+                np.ones(len(batch), dtype=np.float64)
+                if weights is None else weights[start:start + 2048]
+            )
+            acf_sum += np.tensordot(batch_weights, self.segment_acf[absolute], axes=(0, 0))
+            psd_sum += np.tensordot(batch_weights, self.segment_log_psd[absolute], axes=(0, 0))
+            total_weight += float(batch_weights.sum())
+        return acf_sum / total_weight, psd_sum / total_weight
+
+    def _proxy_budget(self, class_size: int, fraction: float, floor_c: int) -> int:
+        """Calculate the requested per-class proxy segment budget."""
+        return min(class_size, max(1, floor_c, int(round(fraction * class_size))))
+
+    def _proxy_herding_class(
+            self,
+            train_positions: np.ndarray,
+            budget: int,
+            cap_exp: float,
+            unit: str,
+            dyn_weight: float,
+            candidate_sample: int,
+            rng: np.random.Generator,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Select one class proxy with greedy RFF-MMD and dynamics herding."""
+        local_exp = self.proxy_train_experiments_[train_positions]
+        exp_values = np.unique(local_exp)
+        exp_sizes = np.asarray([(local_exp == exp).sum() for exp in exp_values])
+        exp_cap = max(1, int(np.floor(cap_exp * budget)))
+        capacity = int(np.minimum(exp_sizes, exp_cap).sum())
+        if capacity < budget:
+            class_label = self.proxy_class_labels_[
+                self.proxy_train_labels_[train_positions[0]]
+            ]
+            raise ValueError(
+                f'Experiment cap cannot provide class {class_label!r} budget {budget}: '
+                f'available capacity is {capacity}. Increase cap_exp or use more experiments.'
+            )
+
+        if unit == 'segment':
+            members = [np.asarray([position], dtype=np.int64) for position in train_positions]
+        else:
+            local_blocks = self.proxy_train_block_uids_[train_positions]
+            members = [
+                np.flatnonzero(local_blocks == block)
+                for block in pd.unique(local_blocks)
+            ]
+            members = [train_positions[member] for member in members]
+
+        unit_sizes = np.asarray([len(member) for member in members], dtype=np.int64)
+        unit_experiments = np.asarray([
+            self.proxy_train_experiments_[member[0]] for member in members
+        ], dtype=np.int64)
+        class_id = int(self.proxy_train_labels_[train_positions[0]])
+        target_phi = self.proxy_class_phi_means_[class_id]
+        target_dyn = self.proxy_class_dyn_means_[class_id]
+        unit_phi = None
+        unit_dyn = None
+        if unit == 'block':
+            unit_phi = np.asarray([
+                self._proxy_phi_for_positions(member).sum(axis=0) for member in members
+            ])
+            unit_dyn = np.asarray([
+                self._proxy_dynamics_for_positions(member).sum(axis=0) for member in members
+            ])
+        selected_phi = np.zeros_like(target_phi)
+        selected_dyn = np.zeros_like(target_dyn)
+        selected_size = 0
+        selected_by_exp = {int(exp): 0 for exp in exp_values}
+        available = np.ones(len(members), dtype=bool)
+        selected_positions = []
+
+        for _ in tqdm(range(budget), desc='Proxy herding', leave=False, mininterval=1.0):
+            eligible = np.flatnonzero(available)
+            if not len(eligible):
+                break
+            exp_ok = np.asarray([
+                selected_by_exp[int(unit_experiments[index])] + unit_sizes[index] <= exp_cap
+                for index in eligible
+            ])
+            size_ok = selected_size + unit_sizes[eligible] <= budget
+            candidates = eligible[exp_ok & size_ok]
+            if not len(candidates):
+                break
+            if len(candidates) > candidate_sample:
+                candidates = rng.choice(candidates, size=candidate_sample, replace=False)
+
+            candidate_counts = selected_size + unit_sizes[candidates]
+            candidate_positions = np.asarray([members[index][0] for index in candidates])
+            candidate_phi = (
+                unit_phi[candidates] if unit_phi is not None
+                else self._proxy_phi_for_positions(candidate_positions)
+            )
+            candidate_dyn = (
+                unit_dyn[candidates] if unit_dyn is not None
+                else self._proxy_dynamics_for_positions(candidate_positions)
+            )
+            phi_means = (selected_phi[None, :] + candidate_phi) / candidate_counts[:, None]
+            dyn_means = (selected_dyn[None, :] + candidate_dyn) / candidate_counts[:, None]
+            phi_error = np.sum((phi_means - target_phi) ** 2, axis=1)
+            dyn_error = np.mean((dyn_means - target_dyn) ** 2, axis=1)
+            best = int(candidates[np.argmin(phi_error + dyn_weight * dyn_error)])
+
+            available[best] = False
+            if unit_phi is not None:
+                selected_phi += unit_phi[best]
+                selected_dyn += unit_dyn[best]
+            else:
+                selected_phi += candidate_phi[np.flatnonzero(candidates == best)[0]]
+                selected_dyn += candidate_dyn[np.flatnonzero(candidates == best)[0]]
+            selected_size += int(unit_sizes[best])
+            selected_by_exp[int(unit_experiments[best])] += int(unit_sizes[best])
+            selected_positions.extend(members[best].tolist())
+
+        if not selected_positions:
+            raise ValueError('Proxy herding could not select any complete training units')
+        if selected_size < budget:
+            self.logger.warning(
+                'Block proxy selected %d of %d requested class segments because '
+                'units are indivisible',
+                selected_size, budget,
+            )
+        selected_positions = np.asarray(selected_positions, dtype=np.int64)
+        return selected_positions, np.ones(len(selected_positions), dtype=np.float64)
+
+    def _proxy_kmeans_class(
+            self,
+            train_positions: np.ndarray,
+            budget: int,
+            cap_exp: float,
+            unit: str,
+            rng: np.random.Generator,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Select real segment or block representatives nearest K-means centers."""
+        if unit == 'segment':
+            unit_members = [np.asarray([position], dtype=np.int64) for position in train_positions]
+            unit_vectors = self.proxy_Z_train_[train_positions]
+        else:
+            local_blocks = self.proxy_train_block_uids_[train_positions]
+            block_values = pd.unique(local_blocks)
+            unit_members = [
+                train_positions[np.flatnonzero(local_blocks == block)]
+                for block in block_values
+            ]
+            unit_vectors = np.asarray([
+                self.proxy_Z_train_[member].mean(axis=0)
+                for member in unit_members
+            ])
+
+        unit_sizes = np.asarray([len(member) for member in unit_members], dtype=np.int64)
+        unit_exp = np.asarray([
+            self.proxy_train_experiments_[member[0]] for member in unit_members
+        ], dtype=np.int64)
+        exp_values = np.unique(unit_exp)
+        exp_counts = np.asarray([
+            (self.proxy_train_experiments_[train_positions] == exp).sum()
+            for exp in exp_values
+        ])
+        exp_cap = max(1, int(np.floor(cap_exp * budget)))
+        capacity = int(np.minimum(exp_counts, exp_cap).sum())
+        if capacity < budget:
+            label = self.proxy_class_labels_[self.proxy_train_labels_[train_positions[0]]]
+            raise ValueError(
+                f'Experiment cap cannot provide class {label!r} budget {budget}: '
+                f'available capacity is {capacity}. Increase cap_exp or use more experiments.'
+            )
+
+        n_clusters = min(budget, len(unit_members))
+        model = KMeans(
+            n_clusters=n_clusters,
+            n_init=5,
+            random_state=int(rng.integers(0, 2 ** 31 - 1)),
+        )
+        cluster_ids = model.fit_predict(unit_vectors, sample_weight=unit_sizes)
+        distances = np.sum(
+            (unit_vectors - model.cluster_centers_[cluster_ids]) ** 2,
+            axis=1,
+        )
+        cluster_sizes = np.bincount(
+            cluster_ids, weights=unit_sizes, minlength=n_clusters
+        )
+        order = np.argsort(distances, kind='stable')
+        selected_units = []
+        selected_by_exp = {int(exp): 0 for exp in exp_values}
+        selected_size = 0
+        available = np.ones(len(unit_members), dtype=bool)
+
+        # Select the nearest real member of each cluster, respecting experiment caps.
+        for cluster in range(n_clusters):
+            candidates = order[(cluster_ids[order] == cluster) & available[order]]
+            for candidate in candidates:
+                exp = int(unit_exp[candidate])
+                size = int(unit_sizes[candidate])
+                if selected_by_exp[exp] + size > exp_cap or selected_size + size > budget:
+                    continue
+                selected_units.append(int(candidate))
+                available[candidate] = False
+                selected_by_exp[exp] += size
+                selected_size += size
+                break
+
+        # Redistribute any unfilled budget across remaining eligible units.
+        if selected_size < budget:
+            for candidate in order:
+                if selected_size >= budget:
+                    break
+                if not available[candidate]:
+                    continue
+                exp = int(unit_exp[candidate])
+                size = int(unit_sizes[candidate])
+                if selected_by_exp[exp] + size > exp_cap or selected_size + size > budget:
+                    continue
+                selected_units.append(int(candidate))
+                available[candidate] = False
+                selected_by_exp[exp] += size
+                selected_size += size
+
+        if not selected_units:
+            label = self.proxy_class_labels_[self.proxy_train_labels_[train_positions[0]]]
+            raise ValueError(
+                f'No whole {unit} units fit the proxy budget for class {label!r}. '
+                'Increase the proxy fraction or use unit="segment".'
+            )
+
+        selected_units = np.asarray(selected_units, dtype=np.int64)
+        selected_cluster_ids = cluster_ids[selected_units]
+        selected_positions = np.concatenate([
+            unit_members[index] for index in selected_units
+        ])
+        selected_cluster_mass = np.bincount(
+            selected_cluster_ids,
+            weights=unit_sizes[selected_units],
+            minlength=n_clusters,
+        )
+        selected_segment_cluster_ids = np.concatenate([
+            np.full(len(unit_members[index]), cluster_ids[index], dtype=np.int64)
+            for index in selected_units
+        ])
+        weights = np.asarray([
+            cluster_sizes[cluster] / selected_cluster_mass[cluster]
+            for cluster in selected_segment_cluster_ids
+        ], dtype=np.float64)
+        represented_mass = float(cluster_sizes[np.unique(selected_cluster_ids)].sum())
+        weights *= float(len(train_positions)) / represented_mass
+        if selected_size < budget:
+            self.logger.warning(
+                'Block K-means proxy selected %d of %d requested class segments '
+                'because units are indivisible',
+                selected_size, budget,
+            )
+        return selected_positions, weights
+
+    def build_proxy(
+            self,
+            proxy_fraction: float | None = None,
+            proxy_size: int | None = None,
+            floor_c: int | None = None,
+            cap_exp: float | None = None,
+            unit: str = 'segment',
+            method: str = 'herding',
+            d: float | None = None,
+            candidate_sample: int | None = None,
+            random_state: int | None = None,
+    ) -> pd.DataFrame:
+        """Construct a train-only proxy using greedy MMD herding or K-means.
+
+        ``proxy_size`` is specified in raw rows and is converted to a segment
+        fraction. A block proxy always retains every segment in selected blocks.
+
+        :param proxy_fraction: Fraction of train segments to retain.
+        :param proxy_size: Approximate number of raw training rows to retain.
+        :param floor_c: Minimum per-class proxy budget in segments.
+        :param cap_exp: Maximum share of a class budget from one experiment.
+        :param unit: Selection unit, ``'segment'`` or ``'block'``.
+        :param method: Selection method, ``'herding'`` or ``'kmeans'``.
+        :param d: Weight of the dynamics distance in herding.
+        :param candidate_sample: Maximum candidates evaluated per herding step.
+        :param random_state: Optional proxy selection seed.
+        :returns: Proxy metadata indexed by segment UID.
+        """
+        if proxy_fraction is not None and proxy_size is not None:
+            raise ValueError('Specify proxy_fraction or proxy_size, not both')
+        if unit not in {'segment', 'block'} or method not in {'herding', 'kmeans'}:
+            raise ValueError(
+                "unit must be 'segment' or 'block'; method must be 'herding' or 'kmeans'"
+            )
+        self._prepare_proxy_space() if not getattr(self, '_proxy_space_ready', False) else None
+
+        n_train = len(self.proxy_train_segment_ids_)
+        if proxy_size is not None:
+            if proxy_size < 1:
+                raise ValueError('proxy_size must be positive')
+            fraction = proxy_size / (n_train * self.seg_sz)
+        elif proxy_fraction is not None:
+            fraction = float(proxy_fraction)
+        else:
+            default_fraction = self.default_proxy_fraction_
+            fraction = float(default_fraction if default_fraction is not None else 0.30)
+        if not 0 < fraction <= 1:
+            raise ValueError('proxy_fraction must be in (0, 1]')
+
+        floor_c = self.proxy_floor_c if floor_c is None else floor_c
+        cap_exp = self.proxy_cap_exp if cap_exp is None else cap_exp
+        d = self.proxy_dyn_weight if d is None else d
+        candidate_sample = (
+            self.proxy_candidate_sample if candidate_sample is None else candidate_sample
+        )
+        if floor_c < 0 or not 0 < cap_exp <= 1 or d < 0 or candidate_sample < 1:
+            raise ValueError('Invalid proxy budget or selection configuration')
+
+        self.logger.info(
+            'Constructing train proxy: fraction=%.3f, unit=%s, method=%s',
+            fraction, unit, method,
+        )
+        rng = np.random.default_rng(
+            self.random_state + 17_171 if random_state is None else random_state
+        )
+        selected_positions = []
+        selected_weights = []
+        budget_rows = []
+
+        for class_id, label in enumerate(tqdm(self.proxy_class_labels_, desc='Proxy classes')):
+            class_positions = np.flatnonzero(self.proxy_train_labels_ == class_id)
+            class_size = len(class_positions)
+            budget = self._proxy_budget(class_size, fraction, floor_c)
+            if method == 'herding':
+                chosen, weights = self._proxy_herding_class(
+                    class_positions, budget, cap_exp, unit, d, candidate_sample, rng
+                )
+            else:
+                chosen, weights = self._proxy_kmeans_class(
+                    class_positions, budget, cap_exp, unit, rng
+                )
+            selected_positions.extend(chosen.tolist())
+            selected_weights.extend(weights.tolist())
+            budget_rows.append({
+                'class':             label,
+                'train_segments':    class_size,
+                'target_budget':     budget,
+                'selected_segments': len(chosen),
+            })
+
+        selected_positions = np.asarray(selected_positions, dtype=np.int64)
+        selected_uids = self.proxy_train_segment_ids_[selected_positions]
+        selected_weights = np.asarray(selected_weights, dtype=np.float64)
+        order = np.argsort(selected_uids)
+        selected_positions = selected_positions[order]
+        selected_uids = selected_uids[order]
+        selected_weights = selected_weights[order]
+
+        metadata = self.segment_table.iloc[
+            self.proxy_train_positions_[selected_positions]
+        ][
+            self.group_cols + ['segment_uid', 'label', 'block_uid', 'block_id', 'segment_id']
+            ].copy()
+        metadata['proxy_weight'] = selected_weights
+        metadata['proxy_fraction'] = fraction
+        metadata['selection_unit'] = unit
+        metadata['selection_method'] = method
+        self.proxy_segment_ids = selected_uids.astype(np.int64)
+        self.proxy_metadata_ = metadata.reset_index(drop=True)
+        self.proxy_budget_report_ = pd.DataFrame(budget_rows)
+        self.proxy_fraction_ = fraction
+        self.proxy_method_ = method
+        self.proxy_unit_ = unit
+        self.proxy_selected_positions_ = selected_positions
+        self.logger.info(
+            'Proxy ready: %d segments (%d rows), actual fraction %.3f',
+            len(selected_uids), len(selected_uids) * self.seg_sz,
+                                len(selected_uids) / n_train,
+        )
+        self.report_dir.mkdir(parents=True, exist_ok=True)
+        self.proxy_metadata_.to_csv(self.report_dir / 'proxy_segments.csv', index=False)
+        self.proxy_budget_report_.to_csv(self.report_dir / 'proxy_class_budgets.csv', index=False)
+        return self.proxy_metadata_.copy()
+
+    def proxy_dataframe(self) -> pd.DataFrame:
+        """Return raw rows belonging to the currently selected proxy segments."""
+        if self.proxy_segment_ids is None or self._segment_row_positions is None:
+            raise RuntimeError('Call build_proxy before requesting proxy_dataframe')
+        lookup = self.proxy_train_uid_to_pos_
+        local_positions = np.asarray([lookup[int(uid)] for uid in self.proxy_segment_ids])
+        segment_positions = self.proxy_train_positions_[local_positions]
+        row_positions = self._segment_row_positions[segment_positions].reshape(-1)
+        row_order = np.argsort(
+            self._segmented['__source_position__'].to_numpy(dtype=np.int64)[row_positions],
+            kind='stable',
+        )
+        output_cols = list(dict.fromkeys(
+            self.group_cols + self.feature_cols + [self.target_col] + self.info_cols
+        ))
+        return self._segmented.iloc[row_positions[row_order]][output_cols].copy()
+
+    def _proxy_quality_metrics(
+            self, metadata: pd.DataFrame
+    ) -> tuple[dict[str, float], pd.DataFrame]:
+        """Measure one proxy against the complete training distribution."""
+        uids = metadata['segment_uid'].to_numpy(dtype=np.int64)
+        positions = np.asarray([self.proxy_train_uid_to_pos_[int(uid)] for uid in uids])
+        weights = metadata['proxy_weight'].to_numpy(dtype=np.float64)
+        total_weight = weights.sum()
+        phi_mean, dynamics_mean = self._proxy_feature_means(positions, weights)
+        mmd_difference = phi_mean - self.proxy_full_phi_mean_
+        mmd2 = float(mmd_difference @ mmd_difference)
+
+        z_proxy = self.proxy_scaled_train_[positions]
+        z_full = self.proxy_scaled_train_
+        ks_values = []
+        for feature in range(z_full.shape[1]):
+            full = np.sort(z_full[:, feature])
+            sample_order = np.argsort(z_proxy[:, feature])
+            sample = z_proxy[sample_order, feature]
+            sample_weights = weights[sample_order]
+            cumulative = np.concatenate([[0.0], np.cumsum(sample_weights)])
+            sample_left = cumulative[np.searchsorted(sample, full, side='left')] / total_weight
+            sample_right = cumulative[np.searchsorted(sample, full, side='right')] / total_weight
+            full_left = np.searchsorted(full, full, side='left') / len(full)
+            full_right = np.searchsorted(full, full, side='right') / len(full)
+            ks_values.append(float(max(
+                np.max(np.abs(sample_left - full_left)),
+                np.max(np.abs(sample_right - full_right)),
+            )))
+
+        dynamics_distance = float(np.mean((dynamics_mean - self.proxy_full_dyn_mean_) ** 2))
+        acf_mean, psd_mean = self._proxy_curve_means(positions, weights)
+        acf_distance = float(
+            np.mean((acf_mean - self.proxy_full_acf_mean_) ** 2)
+            / self.proxy_full_acf_var_
+        )
+        psd_distance = float(
+            np.mean((psd_mean - self.proxy_full_psd_mean_) ** 2)
+            / self.proxy_full_psd_var_
+        )
+
+        class_counts = np.bincount(
+            self.proxy_train_labels_[positions], weights=weights,
+            minlength=len(self.proxy_class_labels_),
+        )
+        full_class_counts = np.bincount(
+            self.proxy_train_labels_, minlength=len(self.proxy_class_labels_)
+        )
+        proxy_shares = class_counts / total_weight
+        full_shares = full_class_counts / len(self.proxy_train_labels_)
+        class_rows = pd.DataFrame({
+            'class':                   self.proxy_class_labels_,
+            'proxy_segments_weighted': class_counts,
+            'proxy_share':             proxy_shares,
+            'train_segments':          full_class_counts,
+            'train_share':             full_shares,
+            'share_deviation':         proxy_shares - full_shares,
+        })
+        metrics = {
+            'proxy_segments':            int(len(positions)),
+            'proxy_weighted_segments':   float(total_weight),
+            'proxy_rows':                int(len(positions) * self.seg_sz),
+            'actual_fraction':           float(len(positions) / len(self.proxy_train_segment_ids_)),
+            'mmd2':                      mmd2,
+            'mean_ks':                   float(np.mean(ks_values)),
+            'max_ks':                    float(np.max(ks_values)),
+            'acf_distance':              acf_distance,
+            'psd_distance':              psd_distance,
+            'dynamics_distance':         dynamics_distance,
+            'class_share_max_deviation': float(np.max(np.abs(proxy_shares - full_shares))),
+        }
+        return metrics, class_rows
+
+    def _plot_proxy_quality(self, report: pd.DataFrame, mmd_limit: float) -> None:
+        """Plot proxy quality metrics against the requested fraction."""
+        if self._plot_backend is None:
+            self.logger.warning('Skipping proxy plots because no graph library is available')
+            return
+        self.report_dir.mkdir(parents=True, exist_ok=True)
+        metric_names = ['mmd2', 'mean_ks', 'acf_distance', 'psd_distance']
+        if self._plot_backend == 'plotly':
+            import plotly.graph_objects as go
+            from plotly.subplots import make_subplots
+            fig = make_subplots(rows=4, cols=1, shared_xaxes=True, subplot_titles=metric_names)
+            for row, metric in enumerate(metric_names, start=1):
+                subset = report.loc[report['feasible']]
+                fig.add_scatter(
+                    x=subset['fraction'] * 100,
+                    y=subset[metric],
+                    mode='lines+markers',
+                    name=metric,
+                    showlegend=False,
+                    row=row,
+                    col=1,
+                )
+                if metric == 'mmd2':
+                    fig.add_hline(y=mmd_limit, line_dash='dash', row=row, col=1)
+            fig.update_xaxes(title_text='Requested proxy fraction (%)', row=4, col=1)
+            fig.update_layout(title='Proxy quality versus proxy size', height=900)
+            fig.write_html(self.report_dir / 'proxy_quality.html', include_plotlyjs='cdn')
+            return
+
+        import matplotlib.pyplot as plt
+        fig, axes = plt.subplots(4, 1, figsize=(8, 12), sharex=True)
+        subset = report.loc[report['feasible']]
+        for ax, metric in zip(axes, metric_names):
+            ax.plot(subset['fraction'] * 100, subset[metric], marker='o')
+            if metric == 'mmd2':
+                ax.axhline(mmd_limit, linestyle='--')
+            ax.set_ylabel(metric)
+        axes[-1].set_xlabel('Requested proxy fraction (%)')
+        fig.suptitle('Proxy quality versus proxy size')
+        fig.tight_layout()
+        fig.savefig(self.report_dir / 'proxy_quality.png', dpi=160)
+        plt.close(fig)
+
+    def evaluate_proxy_sizes(
+            self,
+            fractions: tuple[float, ...] | list[float] = (0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70),
+            floor_c: int | None = None,
+            cap_exp: float | None = None,
+            unit: str = 'segment',
+            method: str = 'herding',
+            d: float | None = None,
+            candidate_sample: int | None = None,
+    ) -> pd.DataFrame:
+        """Evaluate proxy sizes and identify the smallest MMD-tolerable fraction.
+
+        The default is the smallest feasible fraction whose MMD² is no more
+        than ``proxy_mmd_multiplier`` times the value measured at 30%.
+
+        :param fractions: Proxy fractions evaluated against the full train split.
+        :param floor_c: Per-class minimum number of proxy segments.
+        :param cap_exp: Maximum share of class budget from one experiment.
+        :param unit: Selection unit, ``'segment'`` or ``'block'``.
+        :param method: Proxy selection method, ``'herding'`` or ``'kmeans'``.
+        :param d: Dynamics weight for herding.
+        :param candidate_sample: Maximum candidate count per herding step.
+        :returns: Proxy-quality metrics for each requested fraction.
+        """
+        self._prepare_proxy_space() if not getattr(self, '_proxy_space_ready', False) else None
+        fractions = tuple(float(value) for value in fractions)
+        if not fractions or any(not 0 < value <= 1 for value in fractions):
+            raise ValueError('fractions must contain values in (0, 1]')
+        self.logger.info('Evaluating %d proxy fractions against the train split', len(fractions))
+        rows = []
+        class_reports = []
+        for index, fraction in enumerate(tqdm(fractions, desc='Proxy size study')):
+            try:
+                metadata = self.build_proxy(
+                    proxy_fraction=fraction,
+                    floor_c=floor_c,
+                    cap_exp=cap_exp,
+                    unit=unit,
+                    method=method,
+                    d=d,
+                    candidate_sample=candidate_sample,
+                    random_state=self.random_state + 17_171,
+                )
+                metrics, class_report = self._proxy_quality_metrics(metadata)
+                rows.append({'fraction': fraction, 'feasible': True, **metrics})
+                class_report.insert(0, 'fraction', fraction)
+                class_reports.append(class_report)
+            except ValueError as exc:
+                self.logger.warning('Proxy fraction %.3f is infeasible: %s', fraction, exc)
+                rows.append({
+                    'fraction':     fraction,
+                    'feasible':     False,
+                    'error':        str(exc),
+                    'mmd2':         np.nan,
+                    'mean_ks':      np.nan,
+                    'acf_distance': np.nan,
+                    'psd_distance': np.nan,
+                })
+
+        report = pd.DataFrame(rows).sort_values('fraction').reset_index(drop=True)
+        feasible = report.loc[report['feasible']]
+        if feasible.empty:
+            raise ValueError('None of the requested proxy fractions satisfies the experiment cap')
+
+        reference = feasible.iloc[
+            np.argmin(np.abs(feasible['fraction'].to_numpy() - 0.30))
+        ]
+        self.proxy_reference_fraction_ = float(reference['fraction'])
+        self.proxy_reference_mmd2_ = float(reference['mmd2'])
+        mmd_limit = self.proxy_mmd_multiplier * self.proxy_reference_mmd2_
+        within = feasible.loc[feasible['mmd2'] <= mmd_limit + 1e-15]
+        default_fraction = (
+            float(within['fraction'].min())
+            if not within.empty else float(feasible['fraction'].max())
+        )
+        report['mmd_limit'] = mmd_limit
+        report['within_mmd_tolerance'] = report['feasible'] & (report['mmd2'] <= mmd_limit + 1e-15)
+        report['mmd_improvement'] = report['mmd2'] - report['mmd2'].shift(-1)
+        report['mmd_relative_improvement'] = (
+                report['mmd_improvement'] / report['mmd2'].replace(0, np.nan)
+        )
+        report['mmd_plateau'] = (
+                report['feasible']
+                & report['mmd_relative_improvement'].notna()
+                & (report['mmd_relative_improvement'] <= self.proxy_plateau_tolerance)
+        )
+        plateau = report.loc[report['mmd_plateau'], 'fraction']
+        self.proxy_plateau_fraction_ = float(plateau.min()) if not plateau.empty else None
+        self.default_proxy_fraction_ = default_fraction
+        self.proxy_quality_report_ = report
+        self.proxy_class_share_report_ = (
+            pd.concat(class_reports, ignore_index=True) if class_reports else pd.DataFrame()
+        )
+        report.to_csv(self.report_dir / 'proxy_quality.csv', index=False)
+        self.proxy_class_share_report_.to_csv(
+            self.report_dir / 'proxy_class_shares.csv', index=False
+        )
+        self._plot_proxy_quality(report, mmd_limit)
+        self.logger.info(
+            'Recommended proxy fraction %.1f%% (MMD² threshold %.6g relative to %.1f%%)',
+            default_fraction * 100, mmd_limit, self.proxy_reference_fraction_ * 100,
+        )
+        self.build_proxy(
+            proxy_fraction=default_fraction,
+            floor_c=floor_c,
+            cap_exp=cap_exp,
+            unit=unit,
+            method=method,
+            d=d,
+            candidate_sample=candidate_sample,
+            random_state=self.random_state + 17_171,
+        )
+        return report
 
     # ------------------------------------------------------------------
     # Post-fit leakage diagnostic
