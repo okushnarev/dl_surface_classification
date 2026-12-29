@@ -2443,6 +2443,8 @@ class SmartExperimentSplitter:
 
         :returns: Dictionary of report dataframes.
         """
+        self.logger.info('Building Phase D validation reports')
+        self.logger.info('Running integrity and distribution report generation')
         integrity = self.validate_integrity()
         integrity_report = pd.DataFrame([
             {'check': name, 'passed': passed}
@@ -2482,6 +2484,7 @@ class SmartExperimentSplitter:
             frame.to_csv(self.report_dir / f'{name}.csv', index=False)
         self._plot_reports(split_report, baseline, baseline_comparison)
         self.reports_ = reports
+        self.logger.info('Reports written to %s', self.report_dir)
         return reports
 
     # ------------------------------------------------------------------
@@ -2548,6 +2551,10 @@ class SmartExperimentSplitter:
         for split, name in enumerate(self.split_names):
             mask = row_split == split
             result[name] = self._segmented.loc[mask, output_cols].copy()
+        self.logger.info(
+            'Built clean split dataframes: %s',
+            ', '.join(f'{name}={len(frame)} rows' for name, frame in result.items()),
+        )
         return result
 
     def find_split(self, force: bool = False) -> pd.DataFrame:
