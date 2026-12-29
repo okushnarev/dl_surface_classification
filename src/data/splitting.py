@@ -156,7 +156,7 @@ class SmartExperimentSplitter:
             class_share_threshold: float = 0.01,
             mean_ks_threshold: float = 0.08,
             baseline_mmd_percentile: float = 5.0,
-        plot_lib: str | None = None,
+            plot_lib: str | None = None,
             cache_dir: str | Path | None = None,
             split_map: pd.DataFrame | str | Path | None = None,
             ignore_cache: bool = False,
