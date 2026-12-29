@@ -10,6 +10,7 @@ from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.preprocessing import StandardScaler
+from tqdm.auto import tqdm
 
 
 def acf_fft_batch(x: np.ndarray) -> np.ndarray:
@@ -322,7 +323,9 @@ class SmartExperimentSplitter:
         segment_ids = []
         block_ids = []
 
-        for group_key, group_positions in grouped.items():
+        for group_key, group_positions in tqdm(
+            grouped.items(), total=len(grouped), desc='Segmenting experiments'
+        ):
             group_positions = np.asarray(group_positions, dtype=np.int64)
             full_segments, tail_rows = divmod(len(group_positions), self.seg_sz)
             if full_segments < 1:
@@ -684,7 +687,7 @@ class SmartExperimentSplitter:
 
         cluster_ids = np.zeros(len(self.block_table), dtype=np.int64)
         rng_state = self.random_state
-        for class_id in range(self.n_classes):
+        for class_id in tqdm(range(self.n_classes), desc='Clustering classes'):
             positions = np.flatnonzero(self.block_class == class_id)
             n_class_blocks = len(positions)
             if n_class_blocks < 4:
@@ -754,8 +757,8 @@ class SmartExperimentSplitter:
         self.Phi = np.zeros((len(self.block_table), self.rff_dim), dtype=np.float64)
         uid = self.segment_table['block_uid'].to_numpy(dtype=np.int64)
         batch_size = 4096
-        for start in range(0, len(self.Z), batch_size):
         self.logger.info('Building random Fourier feature sums')
+        for start in tqdm(range(0, len(self.Z), batch_size), desc='RFF batches'):
             stop = min(start + batch_size, len(self.Z))
             phi = np.cos(self.Z[start:stop] @ omega + phase) * normalization
             np.add.at(self.Phi, uid[start:stop], phi)
@@ -1237,7 +1240,7 @@ class SmartExperimentSplitter:
         best_assignment = initial_assignment.copy()
         best_score = self._energy(self._raw_terms())
 
-        for restart in range(self.n_restarts):
+        for restart in tqdm(range(self.n_restarts), desc='Annealing restarts'):
             seed = self.random_state + restart
             start_assignment = (
                 initial_assignment
@@ -1249,8 +1252,17 @@ class SmartExperimentSplitter:
             current_score = self._energy(self._raw_terms())
             temperature = self.T0
 
-            for _ in range(self.n_iter):
-                changes = self._cycle_proposal(rng) if self.n_splits >= 3 and rng.random() < 0.05 else None
+            for _ in tqdm(
+                range(self.n_iter),
+                desc=f'Annealing {restart + 1}/{self.n_restarts}',
+                leave=False,
+                mininterval=1.0,
+            ):
+                changes = (
+                    self._cycle_proposal(rng)
+                    if self.n_splits >= 3 and rng.random() < 0.05
+                    else None
+                )
                 if changes is None:
                     source, destination, class_id = self._pick_pair(rng)
                     if class_id is not None:
@@ -1305,8 +1317,8 @@ class SmartExperimentSplitter:
 
     def _repair(self) -> None:
         """Repair remaining class, class-cluster and size deviations."""
-        for _ in range(self.max_repair_steps or 2 * self.n_blocks):
         self.logger.info('Repairing class, cluster and split-size constraints')
+        for _ in tqdm(range(self.max_repair_steps or 2 * self.n_blocks), desc='Constraint repair'):
             current = self._constraint_measure()
             if current <= 1e-14:
                 break
@@ -1838,7 +1850,7 @@ class SmartExperimentSplitter:
         self.logger.info('Generating %d greedy baseline assignments', self.n_baseline)
         metric_rows = []
         rng = np.random.default_rng(self.random_state + 91_337)
-        for baseline_id in range(self.n_baseline):
+        for baseline_id in tqdm(range(self.n_baseline), desc='Baseline splits'):
             assignment = self._greedy_init(rng)
             _, metrics = self._assignment_metrics(assignment)
             metric_rows.append({'baseline_id': baseline_id, **metrics})
