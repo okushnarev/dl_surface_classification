@@ -297,6 +297,9 @@ class SmartExperimentSplitter:
         self.cache_dir = Path(cache_dir) if cache_dir is not None else self.report_dir
         self.split_map = split_map
         self.ignore_cache = ignore_cache
+        if plot_lib not in {None, 'plotly', 'matplotlib'}:
+            raise ValueError("plot_lib must be None, 'plotly' or 'matplotlib'")
+
         self.logger = logging.getLogger(f'{self.__class__.__module__}.{self.__class__.__name__}')
         self.logger.setLevel(logging.INFO)
         self.logger.propagate = False
