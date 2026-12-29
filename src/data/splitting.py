@@ -102,6 +102,9 @@ class SmartExperimentSplitter:
     :param mean_ks_threshold: Acceptance threshold for mean KS statistic.
     :param baseline_mmd_percentile: Required baseline percentile for MMD².
     :param plot_lib: Report backend, ``'plotly'``, ``'matplotlib'`` or automatic.
+    :param cache_dir: Directory containing the reusable block assignment.
+    :param split_map: Optional existing block-assignment dataframe or CSV path.
+    :param ignore_cache: Ignore and clean the managed cache before recomputing.
     """
 
     def __init__(
@@ -151,6 +154,9 @@ class SmartExperimentSplitter:
             mean_ks_threshold: float = 0.08,
             baseline_mmd_percentile: float = 5.0,
         plot_lib: str | None = None,
+            cache_dir: str | Path | None = None,
+            split_map: pd.DataFrame | str | Path | None = None,
+            ignore_cache: bool = False,
     ) -> None:
         if dataframe.empty:
             raise ValueError('dataframe must not be empty')
@@ -285,6 +291,9 @@ class SmartExperimentSplitter:
         self.mean_ks_threshold = mean_ks_threshold
         self.baseline_mmd_percentile = baseline_mmd_percentile
         self.plot_lib = plot_lib
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else self.report_dir
+        self.split_map = split_map
+        self.ignore_cache = ignore_cache
         self.logger = logging.getLogger(f'{self.__class__.__module__}.{self.__class__.__name__}')
         self.logger.setLevel(logging.INFO)
         self.logger.propagate = False
@@ -302,6 +311,10 @@ class SmartExperimentSplitter:
         self.segment_split = None
         self.reports_ = None
         self.split_dataframes_ = None
+        self.cache_hit_ = False
+        self.dataset_fingerprint_ = None
+        self._segment_row_positions = None
+        self._segment_source_positions = None
 
     def _select_plot_backend(self) -> None:
         """Select Plotly or Matplotlib for report generation."""
@@ -325,6 +338,256 @@ class SmartExperimentSplitter:
             self.logger.warning(
                 'No graph library is installed; CSV reports will be written without plots'
             )
+
+    def _clear_output_dirs(self) -> None:
+        """Clean managed output directories before an explicit recomputation."""
+        paths = {self.report_dir.resolve(), self.cache_dir.resolve()}
+        protected = {Path.cwd().resolve(), Path.home().resolve(), Path('/').resolve()}
+        if paths & protected:
+            unsafe = next(iter(paths & protected))
+            raise ValueError(f'Refusing to clean unsafe output directory: {unsafe}')
+        for path in sorted(paths, key=lambda item: len(item.parts), reverse=True):
+            if path.exists():
+                self.logger.info('Cleaning previous split artifacts in %s', path)
+                shutil.rmtree(path)
+        for path in sorted(paths, key=lambda item: len(item.parts)):
+            path.mkdir(parents=True, exist_ok=True)
+
+    def _dataset_fingerprint(self) -> str:
+        """Hash split-relevant data and the realized segmentation layout."""
+        self.logger.info('Checking dataset fingerprint for split-map compatibility')
+        digest = hashlib.blake2b(digest_size=20)
+        columns = list(dict.fromkeys(self.group_cols + self.feature_cols + [self.target_col]))
+        data_hash = pd.util.hash_pandas_object(
+            self.dataframe[columns], index=False, categorize=True
+        ).to_numpy(dtype=np.uint64)
+        segmentation_hash = pd.util.hash_pandas_object(
+            self._segmented[self.group_cols + ['block_id', 'segment_id', 'block_uid']],
+            index=False,
+            categorize=True,
+        ).to_numpy(dtype=np.uint64)
+        digest.update(data_hash.tobytes())
+        digest.update(segmentation_hash.tobytes())
+        signature = {
+            'group_cols':          self.group_cols,
+            'feature_cols':        self.feature_cols,
+            'target_col':          self.target_col,
+            'seg_sz':              self.seg_sz,
+            'data_rate':           self.data_rate,
+            'psd_bins':            self.psd_bins,
+            'lowpass_hz':          self.lowpass_hz,
+            'use_pca':             self.use_pca,
+            'pca_variance':        self.pca_variance,
+            'pca_max':             self.pca_max,
+            'cluster_max':         self.cluster_max,
+            'cluster_include_std': self.cluster_include_std,
+            'cluster_include_acf': self.cluster_include_acf,
+        }
+        digest.update(json.dumps(signature, sort_keys=True, default=str).encode())
+        self.dataset_fingerprint_ = digest.hexdigest()
+        return self.dataset_fingerprint_
+
+    def _build_segment_metadata(self) -> pd.DataFrame:
+        """Build segment identifiers and provenance without signal features."""
+        if self._segmented is None:
+            self._segment()
+        segment_keys = self.group_cols + ['block_uid', 'block_id', 'segment_id']
+        groups = self._segmented.groupby(
+            segment_keys, sort=False, dropna=False, observed=True
+        ).indices
+        keys = list(groups)
+        positions = list(groups.values())
+        lengths = np.fromiter((len(pos) for pos in positions), dtype=np.int64)
+        if np.any(lengths != self.seg_sz):
+            raise ValueError('Every retained segment must contain exactly seg_sz rows')
+
+        row_positions = np.stack(positions)
+        source = self._segmented['__source_position__'].to_numpy(dtype=np.int64)
+        source_matrix = source[row_positions]
+        if np.any(np.diff(source_matrix, axis=1) <= 0):
+            raise ValueError('Original row order is not preserved inside a segment')
+        self._segment_source_positions = source_matrix.copy()
+        self._segment_row_positions = row_positions.copy()
+
+        table = pd.DataFrame(keys, columns=segment_keys)
+        table['segment_uid'] = np.arange(len(table), dtype=np.int64)
+        table['label'] = self._segmented[self.target_col].to_numpy()[row_positions[:, 0]]
+        table['source_start'] = source_matrix[:, 0]
+        table['source_end'] = source_matrix[:, -1]
+        table['forced_train'] = table.groupby(
+            self.group_cols, sort=False, dropna=False, observed=True
+        )['segment_id'].transform('nunique') < self.min_split_segments
+
+        block_label_counts = self._segmented.groupby(
+            'block_uid', sort=False, dropna=False, observed=True
+        )[self.target_col].nunique(dropna=False)
+        if (block_label_counts != 1).any():
+            raise ValueError('Target label must be constant within every block')
+
+        self.segment_table = table
+        return table
+
+    def _save_split_map(self) -> Path:
+        """Persist the block assignment with split-ratio and dataset metadata."""
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        assignment = self.assignment.copy()
+        assignment['split_ratio'] = assignment['split'].map(self.split_ratios)
+        assignment['dataset_fingerprint'] = self.dataset_fingerprint_
+        path = self.cache_dir / 'block_assignment.csv'
+        assignment.to_csv(path, index=False)
+        self.logger.info('Saved reusable block assignment to %s', path)
+        return path
+
+    def _read_split_map(self) -> pd.DataFrame | None:
+        """Load an explicit split map or the managed block-assignment cache."""
+        source = self.split_map
+        if source is None:
+            path = self.cache_dir / 'block_assignment.csv'
+            if not path.exists():
+                return None
+            source = path
+        if isinstance(source, pd.DataFrame):
+            return source.copy()
+        path = Path(source)
+        if not path.exists():
+            raise FileNotFoundError(f'Split map does not exist: {path}')
+        return pd.read_csv(path)
+
+    def _apply_cached_split_map(self, split_map: pd.DataFrame) -> None:
+        """Validate and apply a cached block assignment without optimization."""
+        self.logger.info('Validating cached block assignment')
+        required = set(self.group_cols + ['block_id', 'split'])
+        missing = required - set(split_map.columns)
+        if missing:
+            raise KeyError(f'Split map is missing columns: {missing}')
+
+        fingerprint = self._dataset_fingerprint()
+        if 'dataset_fingerprint' in split_map:
+            fingerprints = split_map['dataset_fingerprint'].dropna().unique()
+            if len(fingerprints) != 1 or fingerprints[0] != fingerprint:
+                raise ValueError('Cached split map belongs to a different dataset or segmentation')
+        else:
+            self.logger.warning(
+                'Split map has no dataset fingerprint; validating its block layout instead'
+            )
+
+        if 'split_ratio' in split_map:
+            stored_ratios = split_map[['split', 'split_ratio']].drop_duplicates()
+            expected = pd.DataFrame({
+                'split':          self.split_names,
+                'expected_ratio': self.ratios,
+            })
+            checked = expected.merge(
+                stored_ratios,
+                on='split',
+                how='left',
+                validate='one_to_one',
+            )
+            if checked['split_ratio'].isna().any() or not np.allclose(
+                    checked['split_ratio'].to_numpy(dtype=np.float64),
+                    checked['expected_ratio'].to_numpy(dtype=np.float64),
+                    rtol=0,
+                    atol=1e-12,
+            ):
+                raise ValueError('Cached split ratios do not match split_ratios')
+        else:
+            self.logger.warning(
+                'Split map has no split_ratio metadata; checking observed segment shares'
+            )
+
+        block_keys = self.group_cols + ['block_id']
+        current = self.segment_table.groupby(
+            block_keys, sort=False, dropna=False, observed=True
+        ).agg(
+            block_uid=('block_uid', 'first'),
+            label=('label', 'first'),
+            n_segments=('segment_id', 'nunique'),
+            forced_train=('forced_train', 'first'),
+        ).reset_index()
+        map_columns = block_keys + ['split']
+        if 'n_segments' in split_map:
+            map_columns.append('n_segments')
+        if 'label' in split_map:
+            map_columns.append('label')
+        if 'forced_train' in split_map:
+            map_columns.append('forced_train')
+        if 'block_uid' in split_map:
+            map_columns.append('block_uid')
+
+        cached = split_map[map_columns].copy()
+        if cached.duplicated(block_keys).any():
+            raise ValueError('Split map contains duplicate experiment/block keys')
+        merged = current.merge(
+            cached,
+            on=block_keys,
+            how='left',
+            validate='one_to_one',
+            suffixes=('', '_cached'),
+            indicator=True,
+        )
+        if not (merged['_merge'] == 'both').all() or len(merged) != len(current):
+            raise ValueError('Split map does not contain exactly the current set of blocks')
+        merged = merged.drop(columns='_merge')
+
+        for col in ('n_segments', 'label', 'forced_train', 'block_uid'):
+            cached_col = f'{col}_cached'
+            if cached_col in merged:
+                left = merged[col]
+                right = merged[cached_col]
+                if col == 'label':
+                    matches = left.astype(str).to_numpy() == right.astype(str).to_numpy()
+                else:
+                    matches = left.to_numpy() == right.to_numpy()
+                if not np.all(matches):
+                    raise ValueError(f'Split map does not match current block metadata: {col}')
+                merged = merged.drop(columns=cached_col)
+
+        if not merged['split'].isin(self.split_names).all():
+            unknown = set(merged['split']) - set(self.split_names)
+            raise ValueError(f'Split map contains unknown split names: {unknown}')
+        if merged['split'].isna().any():
+            raise ValueError('Split map has unassigned blocks')
+
+        self.block_table = merged[
+            self.group_cols + ['block_uid', 'block_id', 'label', 'forced_train', 'n_segments']
+            ].copy()
+        self.block_table['cluster_id'] = 0
+        self.final_assignment_ = pd.Categorical(
+            merged['split'], categories=self.split_names, ordered=True
+        ).codes.astype(np.int64)
+        forced = self.block_table['forced_train'].to_numpy()
+        if (self.final_assignment_[forced] != self.train_idx).any():
+            raise ValueError('Cached split map assigns a forced-train block outside train')
+
+        if 'split_ratio' not in split_map:
+            actual = np.bincount(
+                self.final_assignment_,
+                weights=self.block_table['n_segments'].to_numpy(dtype=np.float64),
+                minlength=self.n_splits,
+            ) / max(1, int(self.block_table['n_segments'].sum()))
+            max_block_share = float(
+                self.block_table['n_segments'].max() / self.block_table['n_segments'].sum()
+            )
+            allowed = max(self.tol_size, max_block_share) + 1e-12
+            if np.any(np.abs(actual - self.ratios) > allowed):
+                raise ValueError('Cached split map does not match requested split ratios')
+
+        self.assignment = self.block_table.copy()
+        self.assignment['split'] = merged['split'].to_numpy()
+        self.assignment['split_ratio'] = self.assignment['split'].map(self.split_ratios)
+        self.segment_split = self.segment_table[
+            self.group_cols + ['segment_uid', 'block_uid', 'block_id', 'segment_id']
+            ].copy()
+        self.segment_split['split'] = [
+            self.split_names[s]
+            for s in self.final_assignment_[
+                self.segment_split['block_uid'].to_numpy(dtype=np.int64)
+            ]
+        ]
+        self._cache_split_index = self.final_assignment_.copy()
+        self.cache_hit_ = True
+        self.final_status_ = {'loaded_from_cache': True}
+        self.logger.info('Loaded cached block assignment for %d blocks', len(self.block_table))
 
     # ------------------------------------------------------------------
     # Segmentation
@@ -2194,16 +2457,69 @@ class SmartExperimentSplitter:
             result[name] = self._segmented.loc[mask, output_cols].copy()
         return result
 
-    def split(self) -> dict[str, pd.DataFrame]:
-        """Run the complete smart split and return clean split dataframes.
+    def find_split(self, force: bool = False) -> pd.DataFrame:
+        """Run the expensive split search and persist its reusable block map.
 
-        :returns: Mapping of split name to clean raw-observation dataframe.
+        :param force: Clean managed output directories before recomputing.
+        :returns: Optimized block assignment dataframe.
         """
-        self.prepare()
-        self.optimize()
-        self.validate_integrity()
-        self.build_report()
+        self.logger.info('Starting a fresh split search')
+        self._reset_run_state()
+        if force:
+            self._clear_output_dirs()
+        self._segment()
+        self._prepare()
+        self._optimize()
+        self._validate_integrity()
+        self._annotate_assignment_cache_fields()
+        self._build_report()
+        self._save_split_map()
         self.split_dataframes_ = self._build_clean_splits()
+        return self.assignment.copy()
+
+    def split(self, ignore_cache: bool | None = None) -> dict[str, pd.DataFrame]:
+        """Load a compatible block map or find one, then build clean splits.
+
+        Expensive feature extraction and optimization are skipped when a valid
+        split map is available. Set ``ignore_cache=True`` to clean managed
+        output directories and recompute the assignment from scratch.
+
+        :param ignore_cache: Override the constructor's cache setting.
+        :returns: Mapping of split names to clean raw-observation dataframes.
+        """
+        bypass_cache = self.ignore_cache if ignore_cache is None else ignore_cache
+        self.logger.info('Starting dataset split; cache bypass=%s', bypass_cache)
+        self._reset_run_state()
+        if bypass_cache:
+            self._clear_output_dirs()
+        self._segment()
+        self._build_segment_metadata()
+
+        cached = None if bypass_cache else self._read_split_map()
+        if cached is not None:
+            try:
+                self._apply_cached_split_map(cached)
+            except ValueError as exc:
+                if self.split_map is not None:
+                    raise
+                self.logger.warning('Cached block assignment is incompatible: %s', exc)
+                self.logger.info('Ignoring stale cache and recomputing the split')
+                cached = None
+            if cached is not None:
+                self._validate_integrity()
+                self.split_dataframes_ = self._build_clean_splits()
+                self.logger.info('Split construction completed from cached block assignment')
+                return self.split_dataframes_
+
+        self.logger.info('No compatible split map found; running split search')
+        self._prepare()
+        self._optimize()
+        self._validate_integrity()
+        self._annotate_assignment_cache_fields()
+        self._build_report()
+        self._save_split_map()
+        self.split_dataframes_ = self._build_clean_splits()
+        self.logger.info('Full split workflow completed')
         return self.split_dataframes_
 
     def fit_transform(self) -> dict[str, pd.DataFrame]:
