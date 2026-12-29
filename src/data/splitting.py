@@ -1,4 +1,5 @@
 from typing import Callable
+import logging
 from pathlib import Path
 
 import numpy as np
@@ -279,6 +280,14 @@ class SmartExperimentSplitter:
         self.class_share_threshold = class_share_threshold
         self.mean_ks_threshold = mean_ks_threshold
         self.baseline_mmd_percentile = baseline_mmd_percentile
+        self.logger = logging.getLogger(f'{self.__class__.__module__}.{self.__class__.__name__}')
+        self.logger.setLevel(logging.INFO)
+        self.logger.propagate = False
+        if not self.logger.handlers:
+            handler = logging.StreamHandler()
+            handler.setLevel(logging.INFO)
+            handler.setFormatter(logging.Formatter('%(asctime)s | %(levelname)s | %(message)s'))
+            self.logger.addHandler(handler)
 
         self._segmented = None
         self.segment_table = None
@@ -301,6 +310,7 @@ class SmartExperimentSplitter:
 
         :returns: Internal segmented dataframe, including proxy columns.
         """
+        self.logger.info('Segmenting experiments into complete segments and blocks')
         grouped = self.dataframe.groupby(
             self.group_cols,
             sort=False,
@@ -357,6 +367,11 @@ class SmartExperimentSplitter:
 
         result['__source_position__'] = source_positions
         self._segmented = result
+        self.logger.info(
+            'Segmentation complete: %d rows retained, %d segments, %d blocks',
+            len(result), result['segment_id'].nunique() if not result.empty else 0,
+            result['block_uid'].nunique() if not result.empty else 0,
+        )
         return result
 
     # ------------------------------------------------------------------
@@ -505,6 +520,7 @@ class SmartExperimentSplitter:
         """
         if self._segmented is None:
             self._segment()
+        self.logger.info('Extracting distribution, dynamics and cross-channel features')
 
         segment_keys = self.group_cols + ['block_uid', 'block_id', 'segment_id']
         groups = self._segmented.groupby(
@@ -553,6 +569,10 @@ class SmartExperimentSplitter:
         self.segment_log_psd = log_psd
         self.segment_table = table
         return table
+        self.logger.info(
+            'Feature extraction complete: %d segments, %d features, ACF %s, PSD %s',
+            len(features), features.shape[1], acf.shape, log_psd.shape,
+        )
 
     def _fit_embedding(self) -> np.ndarray:
         """Standardize segment features and optionally apply PCA.
@@ -561,6 +581,7 @@ class SmartExperimentSplitter:
         """
         if self.segment_table is None:
             self._extract_features()
+        self.logger.info('Fitting StandardScaler and optional PCA embedding')
         variance = self.segment_features.var(axis=0)
         self.feature_mask = variance >= 1e-8
         if not self.feature_mask.any():
@@ -589,6 +610,7 @@ class SmartExperimentSplitter:
             self.pca_n_components_ = self.Z.shape[1]
 
         self._full_feature_sorted = np.sort(self.scaled_features, axis=0)
+        self.logger.info('Embedding ready: %d dimensions', self.Z.shape[1])
         return self.Z
 
     # ------------------------------------------------------------------
@@ -602,6 +624,7 @@ class SmartExperimentSplitter:
         """
         if not hasattr(self, 'Z'):
             self._fit_embedding()
+        self.logger.info('Aggregating segment embeddings and dynamics into blocks')
 
         table = self.segment_table
         n_blocks = int(table['block_uid'].max()) + 1
@@ -640,6 +663,7 @@ class SmartExperimentSplitter:
         if not np.array_equal(self.block_table['block_uid'].to_numpy(), np.arange(n_blocks)):
             raise RuntimeError('Internal block UID ordering is inconsistent')
         self._block_counts = counts
+        self.logger.info('Built %d blocks', n_blocks)
         return self.block_table
 
     def _cluster_blocks(self) -> pd.DataFrame:
@@ -649,6 +673,7 @@ class SmartExperimentSplitter:
         """
         if self.block_table is None:
             self._build_blocks()
+        self.logger.info('Clustering blocks within target classes')
 
         labels, class_values = pd.factorize(self.block_table['label'], sort=False)
         if np.any(labels < 0):
@@ -683,6 +708,7 @@ class SmartExperimentSplitter:
         cluster_index = pd.MultiIndex.from_arrays([self.block_class, cluster_ids])
         self.block_cluster, self.cluster_labels = cluster_index.factorize(sort=False)
         self.n_clusters = len(self.cluster_labels)
+        self.logger.info('Block clustering complete: %d class-cluster strata', self.n_clusters)
         return self.block_table
 
     # ------------------------------------------------------------------
@@ -709,6 +735,7 @@ class SmartExperimentSplitter:
 
     def _build_additive_statistics(self) -> None:
         """Build per-block RFF, moment and dynamics sums."""
+        self.logger.info('Precomputing additive block statistics and RFF features')
         rng = np.random.default_rng(self.random_state)
         if self.rff_bandwidth is None:
             self.rff_bandwidth_ = self._estimate_rff_bandwidth(rng)
@@ -728,6 +755,7 @@ class SmartExperimentSplitter:
         uid = self.segment_table['block_uid'].to_numpy(dtype=np.int64)
         batch_size = 4096
         for start in range(0, len(self.Z), batch_size):
+        self.logger.info('Building random Fourier feature sums')
             stop = min(start + batch_size, len(self.Z))
             phi = np.cos(self.Z[start:stop] @ omega + phase) * normalization
             np.add.at(self.Phi, uid[start:stop], phi)
@@ -741,6 +769,7 @@ class SmartExperimentSplitter:
         self.full_psd_var = max(float(np.var(self.full_psd)), 1e-8)
         self.full_phi_mean = self.Phi.sum(axis=0) / n
         self._full_n_segments = n
+        self.logger.info('Additive statistics ready: %d RFF dimensions', self.rff_dim)
 
     # ------------------------------------------------------------------
     # Split target preparation and initialization
@@ -748,6 +777,7 @@ class SmartExperimentSplitter:
 
     def _prepare_targets(self) -> None:
         """Prepare class, cluster and experiment segment totals."""
+        self.logger.info('Preparing class, cluster and experiment targets')
         self.n_blocks = len(self.block_table)
         self.n_segments = self.block_table['n_segments'].to_numpy(dtype=np.float64)
         self.forced = self.block_table['forced_train'].to_numpy(dtype=bool)
@@ -788,6 +818,7 @@ class SmartExperimentSplitter:
         self._cluster_blocks()
         self._build_additive_statistics()
         self._prepare_targets()
+        self.logger.info('Split-design preparation complete')
         return self.block_table
 
     def _greedy_init(self, rng: np.random.Generator) -> np.ndarray:
@@ -1198,6 +1229,10 @@ class SmartExperimentSplitter:
 
     def _run_annealing(self, initial_assignment: np.ndarray) -> tuple[np.ndarray, float]:
         """Run multi-restart simulated annealing with incremental scoring."""
+        self.logger.info(
+            'Starting simulated annealing: %d restarts × %d iterations',
+            self.n_restarts, self.n_iter,
+        )
         self._set_state(initial_assignment)
         best_assignment = initial_assignment.copy()
         best_score = self._energy(self._raw_terms())
@@ -1238,6 +1273,11 @@ class SmartExperimentSplitter:
                                 best_assignment = self.assignment_state.copy()
                 temperature *= self.cooling
 
+            self.logger.info(
+                'Annealing restart %d/%d complete; best normalized score %.6f',
+                restart + 1, self.n_restarts, best_score,
+            )
+
         return best_assignment, best_score
 
     # ------------------------------------------------------------------
@@ -1266,6 +1306,7 @@ class SmartExperimentSplitter:
     def _repair(self) -> None:
         """Repair remaining class, class-cluster and size deviations."""
         for _ in range(self.max_repair_steps or 2 * self.n_blocks):
+        self.logger.info('Repairing class, cluster and split-size constraints')
             current = self._constraint_measure()
             if current <= 1e-14:
                 break
@@ -1354,6 +1395,7 @@ class SmartExperimentSplitter:
             self._apply_changes(best_changes, best_delta)
 
         self.repair_status_ = self._constraint_summary()
+        self.logger.info('Constraint repair complete: %s', self.repair_status_)
 
     def _constraint_summary(self) -> dict[str, float | bool]:
         """Return final maximum balancing deviations and tolerance flags."""
@@ -1381,6 +1423,7 @@ class SmartExperimentSplitter:
         except ImportError as exc:
             raise ImportError("Install the optional CP-SAT dependency with 'pip install ortools'") from exc
 
+        self.logger.info('Solving block assignment with CP-SAT')
         model = cp_model.CpModel()
         x = [
             [model.NewBoolVar(f'x_{b}_{s}') for s in range(self.n_splits)]
@@ -1433,6 +1476,7 @@ class SmartExperimentSplitter:
             )
         self.cpsat_status_ = solver.StatusName(status)
         self.cpsat_objective_ = solver.ObjectiveValue()
+        self.logger.info('CP-SAT finished with %s', self.cpsat_status_)
         return np.asarray([
             next(s for s in range(self.n_splits) if solver.Value(x[b][s]))
             for b in range(self.n_blocks)
@@ -1447,6 +1491,7 @@ class SmartExperimentSplitter:
 
         :returns: Block assignment and segment assignment dataframes.
         """
+        self.logger.info('Searching for a balanced block assignment')
         if self.block_table is None:
             self.prepare()
         if self.method == 'cpsat':
@@ -1463,6 +1508,7 @@ class SmartExperimentSplitter:
             for key, value in self.initial_terms_.items()
         }
         self.initial_score_ = self._energy(self.initial_terms_)
+        self.logger.info('Initial assignment score: %.6f', self.initial_score_)
         self.initial_assignment_ = initial.copy()
         best_assignment, best_score = self._run_annealing(initial)
         self.best_score_before_repair_ = best_score
@@ -1472,6 +1518,10 @@ class SmartExperimentSplitter:
         self.final_terms_ = self._raw_terms()
         self.final_score_ = self._energy(self.final_terms_)
         self.final_status_ = self._constraint_summary()
+        self.logger.info(
+            'Optimization complete: score %.6f; constraints %s',
+            self.final_score_, self.final_status_,
+        )
 
         assignment = self.block_table.copy()
         assignment['split'] = [self.split_names[s] for s in self.final_assignment_]
@@ -1484,6 +1534,7 @@ class SmartExperimentSplitter:
         ]
         self.assignment = assignment
         self.segment_split = segment_split
+        self.logger.info('Block assignment optimization complete: %.6f', self.final_score_)
         return assignment, segment_split
 
     def validate_integrity(self) -> dict[str, bool]:
@@ -1493,6 +1544,7 @@ class SmartExperimentSplitter:
         """
         if self.assignment is None or self.segment_split is None:
             raise RuntimeError('Run optimize before integrity validation')
+        self.logger.info('Checking segment, block and source-row integrity')
 
         checks = {}
         expected_uids = np.arange(len(self.segment_table), dtype=np.int64)
@@ -1783,6 +1835,7 @@ class SmartExperimentSplitter:
         :param optimized: Aggregate metrics for the optimized assignment.
         :returns: Baseline metric samples and metric percentile comparison.
         """
+        self.logger.info('Generating %d greedy baseline assignments', self.n_baseline)
         metric_rows = []
         rng = np.random.default_rng(self.random_state + 91_337)
         for baseline_id in range(self.n_baseline):
