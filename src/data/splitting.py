@@ -191,7 +191,9 @@ class SmartExperimentSplitter:
         if not 0 < pca_variance < 1:
             raise ValueError('pca_variance must be between 0 and 1')
         if lowpass_hz is not None and not data_rate / seg_sz < lowpass_hz <= data_rate / 2:
-            raise ValueError('lowpass_hz must be above 1 / segment duration and at or below Nyquist')
+            raise ValueError(
+                'lowpass_hz must be above 1 / segment duration and at or below Nyquist'
+            )
         if init not in {'greedy', 'sgkf'} or method not in {'anneal', 'cpsat'}:
             raise ValueError('Invalid initialization or optimization method')
         if n_restarts < 1 or n_iter < 1 or n_baseline < 0:
@@ -239,10 +241,12 @@ class SmartExperimentSplitter:
         if set(self.feature_cols) & set(self.group_cols + [self.target_col]):
             raise ValueError('Feature columns must be separate from grouping and target columns')
         if set(self.info_cols) & set(self.group_cols + self.feature_cols + [self.target_col]):
-            raise ValueError('info_cols must be separate from grouping, feature and target columns')
+            raise ValueError(
+                'info_cols must be separate from grouping, feature and target columns'
+            )
 
         output_internal = {
-            'segment_id', 'block_id', 'block_uid', 'segments_in_block',
+            'segment_id', 'block_id', 'block_uid', 'segs_in_block', 'segments_in_block',
             'forced_train', 'cluster_id', 'segment_uid', '__source_position__',
         }
         conflicts = output_internal.intersection(dataframe.columns)
@@ -254,13 +258,21 @@ class SmartExperimentSplitter:
         }
         self.split_names = list(self.split_ratios)
         self.ratios = np.asarray(list(self.split_ratios.values()), dtype=np.float64)
-        if len(self.split_names) < 2 or np.any(self.ratios <= 0) or not np.isclose(self.ratios.sum(), 1.0):
-            raise ValueError('split_ratios must contain at least two positive ratios summing to one')
+        if (
+                len(self.split_names) < 2
+                or np.any(self.ratios <= 0)
+                or not np.isclose(self.ratios.sum(), 1.0)
+        ):
+            raise ValueError(
+                'split_ratios must contain at least two positive ratios summing to one'
+            )
         if 'train' not in self.split_names:
             raise ValueError("split_ratios must contain a 'train' split")
         self.n_splits = len(self.split_names)
         self.train_idx = self.split_names.index('train')
-        self.val_test_idx = [i for i, name in enumerate(self.split_names) if name in {'val', 'test'}]
+        self.val_test_idx = [
+            i for i, name in enumerate(self.split_names) if name in {'val', 'test'}
+        ]
         if not self.val_test_idx:
             self.val_test_idx = [i for i in range(self.n_splits) if i != self.train_idx]
 
@@ -639,13 +651,12 @@ class SmartExperimentSplitter:
     # ------------------------------------------------------------------
 
     def _segment(self) -> pd.DataFrame:
-        """Split experiment rows into fixed segments and blocks.
+        """Split experiments into complete segments and fixed-size blocks.
 
-        Complete segments are retained. Tail rows are distributed as gaps
-        between blocks and excluded. Group and segment identifiers reset per
-        experiment, while ``block_uid`` is globally unique.
+        Tail rows are distributed between blocks as gaps and excluded. Local
+        segment and block IDs reset per experiment; block UIDs are global.
 
-        :returns: Internal segmented dataframe, including proxy columns.
+        :returns: Internal segmented dataframe with source row positions.
         """
         self.logger.info('Segmenting experiments into complete segments and blocks')
         grouped = self.dataframe.groupby(
@@ -660,7 +671,7 @@ class SmartExperimentSplitter:
         block_ids = []
 
         for group_key, group_positions in tqdm(
-            grouped.items(), total=len(grouped), desc='Segmenting experiments'
+                grouped.items(), total=len(grouped), desc='Segmenting experiments'
         ):
             group_positions = np.asarray(group_positions, dtype=np.int64)
             full_segments, tail_rows = divmod(len(group_positions), self.seg_sz)
@@ -687,9 +698,7 @@ class SmartExperimentSplitter:
 
             selected_positions = group_positions[local_positions]
             local_segment_ids = np.repeat(np.arange(full_segments), self.seg_sz)
-            local_block_ids = np.repeat(
-                np.arange(n_blocks), segments_per_block
-            )[:full_segments]
+            local_block_ids = np.repeat(np.arange(n_blocks), segments_per_block)[:full_segments]
             row_block_ids = np.repeat(local_block_ids, self.seg_sz)
 
             kept_positions.extend(selected_positions.tolist())
@@ -701,9 +710,14 @@ class SmartExperimentSplitter:
         result = self.dataframe.iloc[source_positions].copy()
         result['segment_id'] = np.asarray(segment_ids, dtype=np.int64)[order]
         result['block_id'] = np.asarray(block_ids, dtype=np.int64)[order]
-        result['block_uid'] = result.groupby(self.group_cols + ['block_id']).ngroup()
-        result['segs_in_block'] = result.groupby(self.group_cols + ['block_id'])['segment_id'].transform('nunique')
 
+        block_keys = self.group_cols + ['block_id']
+        result['block_uid'] = result.groupby(
+            block_keys, sort=False, dropna=False, observed=True
+        ).ngroup().astype(np.int64)
+        result['segs_in_block'] = result.groupby(
+            block_keys, sort=False, dropna=False, observed=True
+        )['segment_id'].transform('nunique').astype(np.int64)
         result['__source_position__'] = source_positions
         self._segmented = result
         self.logger.info(
@@ -769,7 +783,9 @@ class SmartExperimentSplitter:
         psd = psd[..., frequency_mask]
         self.psd_frequencies = frequencies.copy()
         if frequencies.size == 0:
-            raise ValueError('No Welch PSD bins remain between the segment limit and upper frequency limit')
+            raise ValueError(
+                'No Welch PSD bins remain between the segment limit and upper frequency limit'
+            )
         log_psd = np.log10(np.maximum(psd, eps))
 
         if f_max > f_min:
@@ -847,71 +863,38 @@ class SmartExperimentSplitter:
                 for i, j in zip(channel_i, channel_j)
             )
 
-        if not np.isfinite(features).all() or not np.isfinite(acf).all() or not np.isfinite(log_psd).all():
+        if (
+                not np.isfinite(features).all()
+                or not np.isfinite(acf).all()
+                or not np.isfinite(log_psd).all()
+        ):
             raise ValueError('Feature extraction produced non-finite values')
         return features, feature_names, acf, log_psd
 
     def _extract_features(self) -> pd.DataFrame:
-        """Create one feature row and dynamics curves per complete segment.
+        """Create numerical features and dynamics curves per complete segment.
 
-        :returns: Segment metadata table; numeric features and curves are held
-            in contiguous NumPy arrays on the splitter.
+        :returns: Segment metadata table; arrays are stored contiguously.
         """
-        if self._segmented is None:
-            self._segment()
         self.logger.info('Extracting distribution, dynamics and cross-channel features')
+        if self.segment_table is None:
+            self._build_segment_metadata()
 
-        segment_keys = self.group_cols + ['block_uid', 'block_id', 'segment_id']
-        groups = self._segmented.groupby(
-            segment_keys,
-            sort=False,
-            dropna=False,
-            observed=True,
-        ).indices
-        keys = list(groups)
-        positions = list(groups.values())
-        lengths = np.fromiter((len(p) for p in positions), dtype=np.int64)
-        if np.any(lengths != self.seg_sz):
-            raise ValueError('Every retained segment must contain exactly seg_sz rows')
-
-        row_positions = np.stack(positions)
         raw = self._segmented[self.feature_cols].to_numpy(dtype=np.float64)
         if not np.isfinite(raw).all():
             raise ValueError('Feature channels contain non-finite values')
-        x = raw[row_positions].transpose(0, 2, 1)
-
+        x = raw[self._segment_row_positions].transpose(0, 2, 1)
         features, names, acf, log_psd = self._extract_segment_features(x)
-        table = pd.DataFrame(keys, columns=segment_keys)
-        table['segment_uid'] = np.arange(len(table), dtype=np.int64)
-        first_rows = row_positions[:, 0]
-        table['label'] = self._segmented[self.target_col].to_numpy()[first_rows]
-
-        block_label_counts = self._segmented.groupby(
-            'block_uid', sort=False, dropna=False
-        )[self.target_col].nunique(dropna=False)
-        if (block_label_counts != 1).any():
-            raise ValueError('Target label must be constant within every block')
-
-        row_sources = self._segmented['__source_position__'].to_numpy(dtype=np.int64)
-        source_matrix = row_sources[row_positions]
-        if np.any(np.diff(source_matrix, axis=1) <= 0):
-            raise ValueError('Original row order is not preserved inside a segment')
-        table['source_start'] = source_matrix[:, 0]
-        table['source_end'] = source_matrix[:, -1]
-        table['forced_train'] = table.groupby(
-            self.group_cols, sort=False, dropna=False, observed=True
-        )['segment_id'].transform('nunique') < self.min_split_segments
-
         self.segment_features = features
         self.segment_feature_names = names
         self.segment_acf = acf
         self.segment_log_psd = log_psd
-        self.segment_table = table
-        return table
+        self._features_ready = True
         self.logger.info(
             'Feature extraction complete: %d segments, %d features, ACF %s, PSD %s',
             len(features), features.shape[1], acf.shape, log_psd.shape,
         )
+        return self.segment_table
 
     def _fit_embedding(self) -> np.ndarray:
         """Standardize segment features and optionally apply PCA.
@@ -919,6 +902,8 @@ class SmartExperimentSplitter:
         :returns: Segment embedding used for clustering and split design.
         """
         if self.segment_table is None:
+            self._build_segment_metadata()
+        if not getattr(self, '_features_ready', False):
             self._extract_features()
         self.logger.info('Fitting StandardScaler and optional PCA embedding')
         variance = self.segment_features.var(axis=0)
@@ -994,7 +979,7 @@ class SmartExperimentSplitter:
             vectors.append((self.ACFsum / counts[:, None, None]).reshape(n_blocks, -1))
         self.block_vectors = np.concatenate(vectors, axis=1)
 
-        first = table.drop_duplicates('block_uid', keep='first').sort_values('block_uid')
+        first = self.segment_table.drop_duplicates('block_uid', keep='first').sort_values('block_uid')
         self.block_table = first[
             self.group_cols + ['block_uid', 'block_id', 'label', 'forced_train']
             ].reset_index(drop=True)
@@ -1145,12 +1130,10 @@ class SmartExperimentSplitter:
         self.segment_block_uid = self.segment_table['block_uid'].to_numpy(dtype=np.int64)
         self.segment_uid = self.segment_table['segment_uid'].to_numpy(dtype=np.int64)
 
-    def prepare(self) -> pd.DataFrame:
-        """Run segmentation, feature extraction, embedding and clustering.
-
-        :returns: Prepared block table.
-        """
-        self._segment()
+    def _prepare(self) -> pd.DataFrame:
+        """Run feature preparation, clustering and additive-statistic setup."""
+        if self._segmented is None:
+            self._segment()
         self._extract_features()
         self._fit_embedding()
         self._build_blocks()
@@ -1179,7 +1162,9 @@ class SmartExperimentSplitter:
         for class_id in range(self.n_classes):
             candidates = np.flatnonzero((self.block_class == class_id) & ~self.forced)
             tie_break = rng.random(len(candidates))
-            order = np.lexsort((tie_break, -self.n_segments[candidates], self.block_cluster[candidates]))
+            order = np.lexsort((
+                tie_break, -self.n_segments[candidates], self.block_cluster[candidates]
+            ))
             for block in candidates[order]:
                 target = self.T_class[:, class_id]
                 deficit = (target - counts[:, class_id]) / target
@@ -1483,9 +1468,13 @@ class SmartExperimentSplitter:
         if not candidates.size:
             return None, None
         surplus = max(0.0, self.agg['class'][source, class_id] - self.T_class[source, class_id])
-        deficit = max(0.0, self.T_class[destination, class_id] - self.agg['class'][destination, class_id])
+        deficit = max(
+            0.0, self.T_class[destination, class_id] - self.agg['class'][destination, class_id]
+        )
         desired = min(surplus, deficit)
-        order = np.lexsort((rng.random(len(candidates)), np.abs(self.n_segments[candidates] - desired)))
+        order = np.lexsort((
+            rng.random(len(candidates)), np.abs(self.n_segments[candidates] - desired)
+        ))
         candidates = candidates[order[:self.candidate_pool]]
         best_changes = None
         best_delta = None
@@ -1589,10 +1578,10 @@ class SmartExperimentSplitter:
             temperature = self.T0
 
             for _ in tqdm(
-                range(self.n_iter),
-                desc=f'Annealing {restart + 1}/{self.n_restarts}',
-                leave=False,
-                mininterval=1.0,
+                    range(self.n_iter),
+                    desc=f'Annealing {restart + 1}/{self.n_restarts}',
+                    leave=False,
+                    mininterval=1.0,
             ):
                 changes = (
                     self._cycle_proposal(rng)
@@ -1602,7 +1591,9 @@ class SmartExperimentSplitter:
                 if changes is None:
                     source, destination, class_id = self._pick_pair(rng)
                     if class_id is not None:
-                        changes, _ = self._guided_proposal(source, destination, class_id, rng)
+                        changes, _ = self._guided_proposal(
+                            source, destination, class_id, rng
+                        )
                     if changes is None:
                         changes = self._random_proposal(source, destination, rng)
 
@@ -1769,7 +1760,9 @@ class SmartExperimentSplitter:
         try:
             from ortools.sat.python import cp_model
         except ImportError as exc:
-            raise ImportError("Install the optional CP-SAT dependency with 'pip install ortools'") from exc
+            raise ImportError(
+                "Install the optional CP-SAT dependency with 'pip install ortools'"
+            ) from exc
 
         self.logger.info('Solving block assignment with CP-SAT')
         model = cp_model.CpModel()
@@ -1799,7 +1792,9 @@ class SmartExperimentSplitter:
                     model.Add(expression >= lower)
                     model.Add(expression <= upper)
                     target_scaled = int(round(target * scale))
-                    abs_dev = model.NewIntVar(0, max(1, total * scale), f'abs_{prefix}_{stratum}_{split}')
+                    abs_dev = model.NewIntVar(
+                        0, max(1, total * scale), f'abs_{prefix}_{stratum}_{split}'
+                    )
                     model.AddAbsEquality(abs_dev, expression * scale - target_scaled)
                     normalized = model.NewIntVar(0, scale + 1, f'norm_{prefix}_{stratum}_{split}')
                     model.Add(normalized * max(total, 1) >= abs_dev)
@@ -1834,14 +1829,14 @@ class SmartExperimentSplitter:
     # Assignment export and integrity validation
     # ------------------------------------------------------------------
 
-    def optimize(self) -> tuple[pd.DataFrame, pd.DataFrame]:
+    def _optimize(self) -> tuple[pd.DataFrame, pd.DataFrame]:
         """Initialize, optimize, repair and export block and segment assignments.
 
         :returns: Block assignment and segment assignment dataframes.
         """
         self.logger.info('Searching for a balanced block assignment')
         if self.block_table is None:
-            self.prepare()
+            self._prepare()
         if self.method == 'cpsat':
             initial = self._solve_cpsat()
             self.hard_constraints = True
@@ -1885,13 +1880,15 @@ class SmartExperimentSplitter:
         self.logger.info('Block assignment optimization complete: %.6f', self.final_score_)
         return assignment, segment_split
 
-    def validate_integrity(self) -> dict[str, bool]:
+    def _validate_integrity(self) -> dict[str, bool]:
         """Run hard assignment and row-order integrity checks.
 
         :returns: Named integrity checks; raises ``AssertionError`` on failure.
         """
         if self.assignment is None or self.segment_split is None:
-            raise RuntimeError('Run optimize before integrity validation')
+            raise RuntimeError(
+                'Run split optimization or load a split map before integrity validation'
+            )
         self.logger.info('Checking segment, block and source-row integrity')
 
         checks = {}
@@ -1910,7 +1907,9 @@ class SmartExperimentSplitter:
         if not checks['one_split_per_block']:
             raise AssertionError('A block is assigned to more than one split')
 
-        forced_uids = self.block_table.loc[self.block_table['forced_train'], 'block_uid'].to_numpy()
+        forced_uids = self.block_table.loc[
+            self.block_table['forced_train'], 'block_uid'
+        ].to_numpy()
         forced_rows = self.assignment[self.assignment['block_uid'].isin(forced_uids)]
         checks['forced_train'] = bool((forced_rows['split'] == 'train').all())
         if not checks['forced_train']:
@@ -1930,6 +1929,13 @@ class SmartExperimentSplitter:
             if np.any(starts > ends):
                 block_order_ok = False
                 break
+        source_positions = self._segment_source_positions
+        checks['source_rows_unique'] = bool(
+            source_positions is not None
+            and len(np.unique(source_positions)) == source_positions.size
+        )
+        if not checks['source_rows_unique']:
+            raise AssertionError('A source row is assigned to more than one retained segment')
         checks['segment_order_preserved'] = block_order_ok
         if not block_order_ok:
             raise AssertionError('Segment order inside one or more blocks is not preserved')
@@ -1971,12 +1977,18 @@ class SmartExperimentSplitter:
         for feature in range(self.scaled_features.shape[1]):
             full = self._full_feature_sorted[:, feature]
             split = split_sorted[:, feature]
-            full_cdf = np.searchsorted(full, full, side='right') / n_full
-            split_cdf = np.searchsorted(split, full, side='right') / n_split
-            difference = np.abs(full_cdf - split_cdf)
-            ks[feature] = difference.max(initial=0.0)
+            full_left = np.searchsorted(full, full, side='left') / n_full
+            full_right = np.searchsorted(full, full, side='right') / n_full
+            split_left = np.searchsorted(split, full, side='left') / n_split
+            split_right = np.searchsorted(split, full, side='right') / n_split
+            left_difference = np.abs(full_left - split_left)
+            right_difference = np.abs(full_right - split_right)
+            ks[feature] = max(
+                left_difference.max(initial=0.0),
+                right_difference.max(initial=0.0),
+            )
             if n_full > 1:
-                wasserstein[feature] = np.sum(difference[:-1] * np.diff(full))
+                wasserstein[feature] = np.sum(right_difference[:-1] * np.diff(full))
         return ks, wasserstein
 
     def _assignment_metrics(
@@ -2177,7 +2189,9 @@ class SmartExperimentSplitter:
             })
         return pd.DataFrame(rows)
 
-    def _baseline_comparison(self, optimized: dict[str, float]) -> tuple[pd.DataFrame, pd.DataFrame]:
+    def _baseline_comparison(
+            self, optimized: dict[str, float]
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
         """Generate greedy baselines and compare optimized metrics by percentile.
 
         :param optimized: Aggregate metrics for the optimized assignment.
@@ -2208,10 +2222,14 @@ class SmartExperimentSplitter:
                     'baseline_median':            median,
                     'baseline_p05':               p05,
                     'baseline_p95':               p95,
-                    'baseline_target_percentile': float(np.percentile(values, self.baseline_mmd_percentile)) if len(
-                        values) else np.nan,
+                    'baseline_target_percentile': (
+                        float(np.percentile(values, self.baseline_mmd_percentile))
+                        if len(values) else np.nan
+                    ),
                     'optimized_percentile':       percentile,
-                    'below_baseline_median':      bool(value < median) if np.isfinite(median) else False,
+                    'below_baseline_median':      (
+                        bool(value < median) if np.isfinite(median) else False
+                    ),
                 })
         return baseline, pd.DataFrame(comparisons)
 
@@ -2271,10 +2289,10 @@ class SmartExperimentSplitter:
         ])
 
     def _plot_reports(
-        self,
-        split_report: pd.DataFrame,
-        baseline: pd.DataFrame,
-        baseline_comparison: pd.DataFrame,
+            self,
+            split_report: pd.DataFrame,
+            baseline: pd.DataFrame,
+            baseline_comparison: pd.DataFrame,
     ) -> None:
         """Write diagnostic plots using Plotly or Matplotlib fallback."""
         if self._plot_backend is None:
@@ -2438,14 +2456,14 @@ class SmartExperimentSplitter:
                 fig.savefig(self.report_dir / 'baseline_distributions.png', dpi=160)
                 plt.close(fig)
 
-    def build_report(self) -> dict[str, pd.DataFrame]:
+    def _build_report(self) -> dict[str, pd.DataFrame]:
         """Generate validation tables, baseline comparison and plots.
 
         :returns: Dictionary of report dataframes.
         """
         self.logger.info('Building Phase D validation reports')
         self.logger.info('Running integrity and distribution report generation')
-        integrity = self.validate_integrity()
+        integrity = self._validate_integrity()
         integrity_report = pd.DataFrame([
             {'check': name, 'passed': passed}
             for name, passed in integrity.items()
@@ -2539,8 +2557,14 @@ class SmartExperimentSplitter:
             if hasattr(self, name):
                 delattr(self, name)
 
+    def _annotate_assignment_cache_fields(self) -> None:
+        """Add enough metadata to validate and reuse the block map."""
+        fingerprint = self._dataset_fingerprint()
+        self.assignment['split_ratio'] = self.assignment['split'].map(self.split_ratios)
+        self.assignment['dataset_fingerprint'] = fingerprint
+
     def _build_clean_splits(self) -> dict[str, pd.DataFrame]:
-        """Create model-ready split dataframes without proxy columns."""
+        """Create model-ready split dataframes without internal columns."""
         output_cols = list(dict.fromkeys(
             self.group_cols + self.feature_cols + [self.target_col] + self.info_cols
         ))
