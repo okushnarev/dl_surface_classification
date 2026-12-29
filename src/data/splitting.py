@@ -1,4 +1,5 @@
 from typing import Callable
+import importlib.util
 import logging
 from pathlib import Path
 
@@ -100,6 +101,7 @@ class SmartExperimentSplitter:
     :param class_share_threshold: Acceptance threshold for class-share error.
     :param mean_ks_threshold: Acceptance threshold for mean KS statistic.
     :param baseline_mmd_percentile: Required baseline percentile for MMD².
+    :param plot_lib: Report backend, ``'plotly'``, ``'matplotlib'`` or automatic.
     """
 
     def __init__(
@@ -148,6 +150,7 @@ class SmartExperimentSplitter:
             class_share_threshold: float = 0.01,
             mean_ks_threshold: float = 0.08,
             baseline_mmd_percentile: float = 5.0,
+        plot_lib: str | None = None,
     ) -> None:
         if dataframe.empty:
             raise ValueError('dataframe must not be empty')
@@ -281,6 +284,7 @@ class SmartExperimentSplitter:
         self.class_share_threshold = class_share_threshold
         self.mean_ks_threshold = mean_ks_threshold
         self.baseline_mmd_percentile = baseline_mmd_percentile
+        self.plot_lib = plot_lib
         self.logger = logging.getLogger(f'{self.__class__.__module__}.{self.__class__.__name__}')
         self.logger.setLevel(logging.INFO)
         self.logger.propagate = False
@@ -289,6 +293,7 @@ class SmartExperimentSplitter:
             handler.setLevel(logging.INFO)
             handler.setFormatter(logging.Formatter('%(asctime)s | %(levelname)s | %(message)s'))
             self.logger.addHandler(handler)
+        self._select_plot_backend()
 
         self._segmented = None
         self.segment_table = None
@@ -297,6 +302,29 @@ class SmartExperimentSplitter:
         self.segment_split = None
         self.reports_ = None
         self.split_dataframes_ = None
+
+    def _select_plot_backend(self) -> None:
+        """Select Plotly or Matplotlib for report generation."""
+        available = {
+            name: importlib.util.find_spec(name) is not None
+            for name in ('plotly', 'matplotlib')
+        }
+        requested = self.plot_lib
+        if requested is not None and available[requested]:
+            self._plot_backend = requested
+            return
+        if requested is not None:
+            self.logger.warning('%s is unavailable; trying the other plotting library', requested)
+
+        if available['plotly']:
+            self._plot_backend = 'plotly'
+        elif available['matplotlib']:
+            self._plot_backend = 'matplotlib'
+        else:
+            self._plot_backend = None
+            self.logger.warning(
+                'No graph library is installed; CSV reports will be written without plots'
+            )
 
     # ------------------------------------------------------------------
     # Segmentation
@@ -1935,84 +1963,167 @@ class SmartExperimentSplitter:
         ])
 
     def _plot_reports(
-            self,
-            split_report: pd.DataFrame,
-            baseline: pd.DataFrame,
-            baseline_comparison: pd.DataFrame,
+        self,
+        split_report: pd.DataFrame,
+        baseline: pd.DataFrame,
+        baseline_comparison: pd.DataFrame,
     ) -> None:
-        """Write split-size, dynamics and baseline diagnostic plots."""
-        import matplotlib.pyplot as plt
-
+        """Write diagnostic plots using Plotly or Matplotlib fallback."""
+        if self._plot_backend is None:
+            self.logger.warning('Skipping diagnostic plots because no graph library is available')
+            return
         self.report_dir.mkdir(parents=True, exist_ok=True)
-        fig, ax = plt.subplots(figsize=(8, 4))
-        x = np.arange(self.n_splits)
-        width = 0.38
-        ax.bar(x - width / 2, split_report['share'], width, label='Actual')
-        ax.bar(x + width / 2, split_report['target_share'], width, label='Target')
-        ax.set_xticks(x, self.split_names)
-        ax.set_ylabel('Segment share')
-        ax.set_title('Split sizes')
-        ax.legend()
-        fig.tight_layout()
-        fig.savefig(self.report_dir / 'split_sizes.png', dpi=160)
-        plt.close(fig)
-
         segment_split = self.final_assignment_[self.segment_block_uid]
         full_acf = self.segment_acf.mean(axis=0)
-        fig, ax = plt.subplots(figsize=(9, 5))
-        for split, name in enumerate(self.split_names):
-            positions = np.flatnonzero(segment_split == split)
-            if len(positions):
-                curve = self.segment_acf[positions].mean(axis=0)
-                ax.plot(curve.mean(axis=0), label=name)
-        ax.plot(full_acf.mean(axis=0), label='full', linewidth=2, linestyle='--')
-        ax.set_xlabel('Lag (samples)')
-        ax.set_ylabel('Mean normalized ACF')
-        ax.set_title('Mean autocorrelation by split')
-        ax.legend()
-        fig.tight_layout()
-        fig.savefig(self.report_dir / 'mean_acf.png', dpi=160)
-        plt.close(fig)
-
         full_psd = self.segment_log_psd.mean(axis=0)
-        fig, ax = plt.subplots(figsize=(9, 5))
-        for split, name in enumerate(self.split_names):
-            positions = np.flatnonzero(segment_split == split)
-            if len(positions):
-                curve = self.segment_log_psd[positions].mean(axis=0)
-                frequency_axis = self.psd_frequencies if hasattr(self, 'psd_frequencies') else np.arange(
-                    curve.shape[-1])
-                ax.plot(frequency_axis, curve.mean(axis=0), label=name)
-        frequency_axis = self.psd_frequencies if hasattr(self, 'psd_frequencies') else np.arange(full_psd.shape[-1])
-        ax.plot(frequency_axis, full_psd.mean(axis=0), label='full', linewidth=2, linestyle='--')
-        if hasattr(self, 'psd_frequencies') and len(self.psd_frequencies) == full_psd.shape[-1]:
-            ax.set_xlabel('Frequency (Hz)')
-            ax.set_xlim(float(self.psd_frequencies[0]), float(self.psd_frequencies[-1]))
-        else:
-            ax.set_xlabel('Welch frequency bin')
-        ax.set_ylabel('Mean log10 PSD')
-        ax.set_title('Mean log-PSD by split')
-        ax.legend()
-        fig.tight_layout()
-        fig.savefig(self.report_dir / 'mean_log_psd.png', dpi=160)
-        plt.close(fig)
+        metric_names = [
+            name for name in (
+                'mmd2', 'mean_ks', 'mean_wasserstein', 'moment_error',
+                'acf_distance', 'psd_distance',
+            ) if name in baseline
+        ]
 
-        if not baseline.empty and not baseline_comparison.empty:
-            metrics = ['mmd2', 'mean_ks', 'mean_wasserstein', 'moment_error', 'acf_distance', 'psd_distance']
-            available = [metric for metric in metrics if metric in baseline]
-            if available:
+        if self._plot_backend == 'plotly':
+            import plotly.graph_objects as go
+            from plotly.subplots import make_subplots
+
+            self.logger.info('Writing Plotly diagnostic reports')
+            fig = go.Figure()
+            fig.add_bar(name='Actual', x=split_report['split'], y=split_report['share'])
+            fig.add_bar(name='Target', x=split_report['split'], y=split_report['target_share'])
+            fig.update_layout(
+                title='Split sizes',
+                barmode='group',
+                yaxis_title='Segment share',
+            )
+            fig.write_html(self.report_dir / 'split_sizes.html', include_plotlyjs='cdn')
+
+            fig = go.Figure()
+            for split, name in enumerate(self.split_names):
+                positions = np.flatnonzero(segment_split == split)
+                if positions.size:
+                    curve = self.segment_acf[positions].mean(axis=0).mean(axis=0)
+                    fig.add_scatter(y=curve, mode='lines', name=name)
+            fig.add_scatter(
+                y=full_acf.mean(axis=0), mode='lines', name='full',
+                line={'dash': 'dash', 'width': 3},
+            )
+            fig.update_layout(
+                title='Mean autocorrelation by split',
+                xaxis_title='Lag (samples)',
+                yaxis_title='Mean normalized ACF',
+            )
+            fig.write_html(self.report_dir / 'mean_acf.html', include_plotlyjs='cdn')
+
+            fig = go.Figure()
+            for split, name in enumerate(self.split_names):
+                positions = np.flatnonzero(segment_split == split)
+                if positions.size:
+                    curve = self.segment_log_psd[positions].mean(axis=0).mean(axis=0)
+                    fig.add_scatter(
+                        x=self.psd_frequencies, y=curve,
+                        mode='lines', name=name,
+                    )
+            fig.add_scatter(
+                x=self.psd_frequencies, y=full_psd.mean(axis=0),
+                mode='lines', name='full',
+                line={'dash': 'dash', 'width': 3},
+            )
+            fig.update_layout(
+                title='Mean log-PSD by split',
+                xaxis_title='Frequency (Hz)',
+                yaxis_title='Mean log10 PSD',
+            )
+            fig.write_html(self.report_dir / 'mean_log_psd.html', include_plotlyjs='cdn')
+
+            if metric_names and not baseline.empty:
+                rows = len(metric_names)
+                fig = make_subplots(rows=rows, cols=1, subplot_titles=metric_names)
+                for row, metric in enumerate(metric_names, start=1):
+                    fig.add_histogram(
+                        x=baseline[metric].dropna(),
+                        name='Greedy baseline',
+                        showlegend=row == 1,
+                        row=row,
+                        col=1,
+                    )
+                    fig.add_vline(
+                        x=self.final_metrics_[metric],
+                        line_dash='dash',
+                        annotation_text='Optimized',
+                        row=row,
+                        col=1,
+                    )
+                fig.update_layout(
+                    title='Optimized split versus greedy baselines',
+                    height=max(500, 260 * rows),
+                )
+                fig.write_html(
+                    self.report_dir / 'baseline_distributions.html',
+                    include_plotlyjs='cdn',
+                )
+
+        elif self._plot_backend == 'matplotlib':
+            import matplotlib.pyplot as plt
+
+            self.logger.info('Writing Matplotlib diagnostic reports')
+            fig, ax = plt.subplots(figsize=(8, 4))
+            x = np.arange(self.n_splits)
+            width = 0.38
+            ax.bar(x - width / 2, split_report['share'], width, label='Actual')
+            ax.bar(x + width / 2, split_report['target_share'], width, label='Target')
+            ax.set_xticks(x, self.split_names)
+            ax.set_ylabel('Segment share')
+            ax.set_title('Split sizes')
+            ax.legend()
+            fig.tight_layout()
+            fig.savefig(self.report_dir / 'split_sizes.png', dpi=160)
+            plt.close(fig)
+
+            fig, ax = plt.subplots(figsize=(9, 5))
+            for split, name in enumerate(self.split_names):
+                positions = np.flatnonzero(segment_split == split)
+                if positions.size:
+                    ax.plot(self.segment_acf[positions].mean(axis=0).mean(axis=0), label=name)
+            ax.plot(full_acf.mean(axis=0), label='full', linewidth=2, linestyle='--')
+            ax.set_xlabel('Lag (samples)')
+            ax.set_ylabel('Mean normalized ACF')
+            ax.set_title('Mean autocorrelation by split')
+            ax.legend()
+            fig.tight_layout()
+            fig.savefig(self.report_dir / 'mean_acf.png', dpi=160)
+            plt.close(fig)
+
+            fig, ax = plt.subplots(figsize=(9, 5))
+            for split, name in enumerate(self.split_names):
+                positions = np.flatnonzero(segment_split == split)
+                if positions.size:
+                    ax.plot(
+                        self.psd_frequencies,
+                        self.segment_log_psd[positions].mean(axis=0).mean(axis=0),
+                        label=name,
+                    )
+            ax.plot(
+                self.psd_frequencies, full_psd.mean(axis=0),
+                label='full', linewidth=2, linestyle='--',
+            )
+            ax.set_xlabel('Frequency (Hz)')
+            ax.set_ylabel('Mean log10 PSD')
+            ax.set_title('Mean log-PSD by split')
+            ax.legend()
+            fig.tight_layout()
+            fig.savefig(self.report_dir / 'mean_log_psd.png', dpi=160)
+            plt.close(fig)
+
+            if metric_names and not baseline.empty:
                 fig, axes = plt.subplots(
-                    len(available), 1,
-                    figsize=(8, max(3, 2.2 * len(available))),
+                    len(metric_names), 1,
+                    figsize=(8, max(3, 2.2 * len(metric_names))),
                     squeeze=False,
                 )
-                for ax, metric in zip(axes[:, 0], available):
+                for ax, metric in zip(axes[:, 0], metric_names):
                     ax.hist(baseline[metric].dropna(), bins=25)
-                    ax.axvline(
-                        self.final_metrics_[metric],
-                        linestyle='--',
-                        label='optimized',
-                    )
+                    ax.axvline(self.final_metrics_[metric], linestyle='--', label='optimized')
                     ax.set_title(metric)
                     ax.legend()
                 fig.tight_layout()
