@@ -2268,7 +2268,7 @@ class SmartExperimentSplitter:
             ('long_experiment_coverage', long_coverage_ok, float(self._coverage_violations(self.final_assignment_)), 0),
         ]
         overall = all(item[1] for item in checks)
-        checks.append(('phase_d_pass', overall, np.nan, 'all criteria'))
+        checks.append(('overall_pass', overall, np.nan, 'all criteria'))
         return pd.DataFrame(
             [
                 {'criterion': name, 'passed': passed, 'value': value, 'threshold': threshold}
@@ -2465,7 +2465,7 @@ class SmartExperimentSplitter:
 
         :returns: Dictionary of report dataframes.
         """
-        self.logger.info('Building Phase D validation reports')
+        self.logger.info('Building validation reports')
         self.logger.info('Running integrity and distribution report generation')
         integrity = self._validate_integrity()
         integrity_report = pd.DataFrame([{'check': name, 'passed': passed} for name, passed in integrity.items()])
