@@ -2915,6 +2915,58 @@ class SmartExperimentSplitter:
         """Calculate the requested per-class proxy segment budget."""
         return min(class_size, max(1, floor_c, int(round(fraction * class_size))))
 
+    def _proxy_experiment_cap(
+        self,
+        train_positions: np.ndarray,
+        budget: int,
+        cap_exp: float,
+    ) -> int:
+        """Return the smallest integer experiment cap that can satisfy a class budget.
+
+        :param train_positions: Training-segment positions belonging to one class.
+        :param budget: Requested number of proxy segments for the class.
+        :param cap_exp: User-configured maximum experiment share of the class budget.
+        :returns: Maximum number of segments allowed from one experiment.
+        """
+        _, experiment_sizes = np.unique(
+            self.proxy_train_experiments_[train_positions],
+            return_counts=True,
+        )
+
+        requested_cap = max(1, int(np.floor(cap_exp * budget)))
+        capacity = int(np.minimum(experiment_sizes, requested_cap).sum())
+
+        if capacity >= budget:
+            return requested_cap
+
+        low = requested_cap + 1
+        high = min(budget, int(experiment_sizes.max()))
+
+        while low < high:
+            middle = (low + high) // 2
+            middle_capacity = int(np.minimum(experiment_sizes, middle).sum())
+
+            if middle_capacity >= budget:
+                high = middle
+            else:
+                low = middle + 1
+
+        chosen_cap = low
+        class_id = int(self.proxy_train_labels_[train_positions[0]])
+        class_label = self.proxy_class_labels_[class_id]
+
+        self.logger.info(
+            'Automatically increased proxy experiment cap for class %r: '
+            'cap_exp %.4f -> %.4f (%d -> %d segments per experiment)',
+            class_label,
+            cap_exp,
+            chosen_cap / budget,
+            requested_cap,
+            chosen_cap,
+        )
+
+        return chosen_cap
+
     def _proxy_herding_class(
         self,
         train_positions: np.ndarray,
@@ -2928,15 +2980,7 @@ class SmartExperimentSplitter:
         """Select one class proxy with greedy RFF-MMD and dynamics herding."""
         local_exp = self.proxy_train_experiments_[train_positions]
         exp_values = np.unique(local_exp)
-        exp_sizes = np.asarray([(local_exp == exp).sum() for exp in exp_values])
-        exp_cap = max(1, int(np.floor(cap_exp * budget)))
-        capacity = int(np.minimum(exp_sizes, exp_cap).sum())
-        if capacity < budget:
-            class_label = self.proxy_class_labels_[self.proxy_train_labels_[train_positions[0]]]
-            raise ValueError(
-                f'Experiment cap cannot provide class {class_label!r} budget {budget}: '
-                f'available capacity is {capacity}. Increase cap_exp or use more experiments.'
-            )
+        exp_cap = self._proxy_experiment_cap(train_positions, budget, cap_exp)
 
         if unit == 'segment':
             members = [np.asarray([position], dtype=np.int64) for position in train_positions]
@@ -2947,14 +2991,18 @@ class SmartExperimentSplitter:
 
         unit_sizes = np.asarray([len(member) for member in members], dtype=np.int64)
         unit_experiments = np.asarray([self.proxy_train_experiments_[member[0]] for member in members], dtype=np.int64)
+
         class_id = int(self.proxy_train_labels_[train_positions[0]])
         target_phi = self.proxy_class_phi_means_[class_id]
         target_dyn = self.proxy_class_dyn_means_[class_id]
+
         unit_phi: np.ndarray | None = None
         unit_dyn: np.ndarray | None = None
+
         if unit == 'block':
             unit_phi = np.asarray([self._proxy_phi_for_positions(member).sum(axis=0) for member in members])
             unit_dyn = np.asarray([self._proxy_dynamics_for_positions(member).sum(axis=0) for member in members])
+
         selected_phi = np.zeros_like(target_phi)
         selected_dyn = np.zeros_like(target_dyn)
         selected_size = 0
@@ -2964,20 +3012,26 @@ class SmartExperimentSplitter:
 
         for _ in tqdm(range(budget), desc='Proxy herding', leave=False, mininterval=1.0):
             eligible = np.flatnonzero(available)
+
             if not len(eligible):
                 break
+
             exp_ok = np.asarray(
                 [selected_by_exp[int(unit_experiments[index])] + unit_sizes[index] <= exp_cap for index in eligible]
             )
+
             size_ok = selected_size + unit_sizes[eligible] <= budget
             candidates = eligible[exp_ok & size_ok]
+
             if not len(candidates):
                 break
+
             if len(candidates) > candidate_sample:
                 candidates = rng.choice(candidates, size=candidate_sample, replace=False)
 
             candidate_counts = selected_size + unit_sizes[candidates]
             candidate_positions = np.asarray([members[index][0] for index in candidates])
+
             candidate_phi = (
                 unit_phi[candidates] if unit_phi is not None else self._proxy_phi_for_positions(candidate_positions)
             )
@@ -2986,31 +3040,39 @@ class SmartExperimentSplitter:
                 if unit_dyn is not None
                 else self._proxy_dynamics_for_positions(candidate_positions)
             )
+
             phi_means = (selected_phi[None, :] + candidate_phi) / candidate_counts[:, None]
             dyn_means = (selected_dyn[None, :] + candidate_dyn) / candidate_counts[:, None]
+
             phi_error = np.sum((phi_means - target_phi) ** 2, axis=1)
             dyn_error = np.mean((dyn_means - target_dyn) ** 2, axis=1)
+
             best = int(candidates[np.argmin(phi_error + dyn_weight * dyn_error)])
 
             available[best] = False
+
             if unit_phi is not None:
                 selected_phi += unit_phi[best]
                 selected_dyn += unit_dyn[best]
             else:
-                selected_phi += candidate_phi[np.flatnonzero(candidates == best)[0]]
-                selected_dyn += candidate_dyn[np.flatnonzero(candidates == best)[0]]
+                best_position = np.flatnonzero(candidates == best)[0]
+                selected_phi += candidate_phi[best_position]
+                selected_dyn += candidate_dyn[best_position]
+
             selected_size += int(unit_sizes[best])
             selected_by_exp[int(unit_experiments[best])] += int(unit_sizes[best])
             selected_positions.extend(members[best].tolist())
 
         if not selected_positions:
             raise ValueError('Proxy herding could not select any complete training units')
+
         if selected_size < budget:
             self.logger.warning(
                 'Block proxy selected %d of %d requested class segments because units are indivisible',
                 selected_size,
                 budget,
             )
+
         selected_positions = np.asarray(selected_positions, dtype=np.int64)
         return selected_positions, np.ones(len(selected_positions), dtype=np.float64)
 
@@ -3034,16 +3096,9 @@ class SmartExperimentSplitter:
 
         unit_sizes = np.asarray([len(member) for member in unit_members], dtype=np.int64)
         unit_exp = np.asarray([self.proxy_train_experiments_[member[0]] for member in unit_members], dtype=np.int64)
+
         exp_values = np.unique(unit_exp)
-        exp_counts = np.asarray([(self.proxy_train_experiments_[train_positions] == exp).sum() for exp in exp_values])
-        exp_cap = max(1, int(np.floor(cap_exp * budget)))
-        capacity = int(np.minimum(exp_counts, exp_cap).sum())
-        if capacity < budget:
-            label = self.proxy_class_labels_[self.proxy_train_labels_[train_positions[0]]]
-            raise ValueError(
-                f'Experiment cap cannot provide class {label!r} budget {budget}: '
-                f'available capacity is {capacity}. Increase cap_exp or use more experiments.'
-            )
+        exp_cap = self._proxy_experiment_cap(train_positions, budget, cap_exp)
 
         n_clusters = min(budget, len(unit_members))
         model = KMeans(
@@ -3051,12 +3106,16 @@ class SmartExperimentSplitter:
             n_init=5,
             random_state=int(rng.integers(0, 2**31 - 1)),
         )
+
         cluster_ids = model.fit_predict(unit_vectors, sample_weight=unit_sizes)
+
         distances = np.sum(
             (unit_vectors - model.cluster_centers_[cluster_ids]) ** 2,
             axis=1,
         )
+
         cluster_sizes = np.bincount(cluster_ids, weights=unit_sizes, minlength=n_clusters)
+
         order = np.argsort(distances, kind='stable')
         selected_units = []
         selected_by_exp = {int(exp): 0 for exp in exp_values}
@@ -3066,11 +3125,14 @@ class SmartExperimentSplitter:
         # Select the nearest real member of each cluster, respecting experiment caps.
         for cluster in range(n_clusters):
             candidates = order[(cluster_ids[order] == cluster) & available[order]]
+
             for candidate in candidates:
                 exp = int(unit_exp[candidate])
                 size = int(unit_sizes[candidate])
+
                 if selected_by_exp[exp] + size > exp_cap or selected_size + size > budget:
                     continue
+
                 selected_units.append(int(candidate))
                 available[candidate] = False
                 selected_by_exp[exp] += size
@@ -3082,12 +3144,16 @@ class SmartExperimentSplitter:
             for candidate in order:
                 if selected_size >= budget:
                     break
+
                 if not available[candidate]:
                     continue
+
                 exp = int(unit_exp[candidate])
                 size = int(unit_sizes[candidate])
+
                 if selected_by_exp[exp] + size > exp_cap or selected_size + size > budget:
                     continue
+
                 selected_units.append(int(candidate))
                 available[candidate] = False
                 selected_by_exp[exp] += size
@@ -3102,27 +3168,34 @@ class SmartExperimentSplitter:
 
         selected_units = np.asarray(selected_units, dtype=np.int64)
         selected_cluster_ids = cluster_ids[selected_units]
+
         selected_positions = np.concatenate([unit_members[index] for index in selected_units])
+
         selected_cluster_mass = np.bincount(
             selected_cluster_ids,
             weights=unit_sizes[selected_units],
             minlength=n_clusters,
         )
+
         selected_segment_cluster_ids = np.concatenate(
             [np.full(len(unit_members[index]), cluster_ids[index], dtype=np.int64) for index in selected_units]
         )
+
         weights = np.asarray(
             [cluster_sizes[cluster] / selected_cluster_mass[cluster] for cluster in selected_segment_cluster_ids],
             dtype=np.float64,
         )
+
         represented_mass = float(cluster_sizes[np.unique(selected_cluster_ids)].sum())
         weights *= float(len(train_positions)) / represented_mass
+
         if selected_size < budget:
             self.logger.warning(
                 'Block K-means proxy selected %d of %d requested class segments because units are indivisible',
                 selected_size,
                 budget,
             )
+
         return selected_positions, weights
 
     def build_proxy(
