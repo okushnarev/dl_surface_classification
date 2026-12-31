@@ -14,7 +14,10 @@ from src.engine.optimizer import add_optimizer_args, run_optimization
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description='Hyperparameter Optimization Runner')
+    parser = argparse.ArgumentParser(
+        description='Hyperparameter Optimization Runner',
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
 
     # Singe mod to run individual experiments without config file
     parser.add_argument('--single_run', action='store_true', help='Run a single optimization task via CLI arguments')
@@ -33,10 +36,15 @@ def parse_args():
     if not any(action.dest == 'dataset' for action in parser._actions):
         parser.add_argument('--dataset', type=str, default='belyaev_kushnarev')
 
-    return parser.parse_args()
+    args = parser.parse_args()
+    explicit_args = {
+        k: v for k, v in vars(args).items()
+        if v != parser.get_default(k)
+    }
+    return args, explicit_args
 
 
-def run_batch_mode(args):
+def run_batch_mode(args, explicit_args):
     """
     Reads YAML and runs optimization experiments sequentially.
     """
@@ -79,6 +87,9 @@ def run_batch_mode(args):
         run_config['exp_name'] = exp_name
         run_config['config_name'] = args.config_name
 
+        # Override config args with CLI
+        run_config |= explicit_args
+
         # Compose CLI command
         # Call THIS script again, but in --single_run mode
         cmd = [sys.executable, str(Path(__file__).resolve()), '--single_run']
@@ -110,9 +121,9 @@ def run_worker_mode(args):
 
 
 if __name__ == '__main__':
-    args = parse_args()
+    args, explicit_args = parse_args()
 
     if args.single_run:
         run_worker_mode(args)
     else:
-        run_batch_mode(args)
+        run_batch_mode(args, explicit_args)

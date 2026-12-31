@@ -15,14 +15,19 @@ from src.engine.trainer import add_trainer_args, train_model
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description='Training Runner')
+    parser = argparse.ArgumentParser(
+        description='Training Runner',
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
 
     # Singe mod to run individual experiments without config file
     parser.add_argument('--single_run', action='store_true', help='Run a single experiment via CLI arguments')
 
     # Runner args
     parser.add_argument('--nn_name', type=str, help='Name of the model (folder in configs/experiments)')
-    parser.add_argument('--config_name', type=str, default='belyaev_kushnarev', help='Name of the YAML config file (without .yaml)')
+    parser.add_argument(
+        '--config_name', type=str, default='belyaev_kushnarev', help='Name of the YAML config file (without .yaml)'
+    )
     parser.add_argument('--n_jobs', type=int, default=1, help='Number of parallel experiments to run')
 
     # Trainer args from engine/trainer
@@ -35,10 +40,16 @@ def parse_args():
     if not any(action.dest == 'dataset' for action in parser._actions):
         parser.add_argument('--dataset', type=str, default='belyaev_kushnarev')
 
-    return parser.parse_args()
+    args = parser.parse_args()
+    explicit_args = {
+        k: v for k, v in vars(args).items()
+        if v != parser.get_default(k)
+    }
+    return args, explicit_args
 
 
-def run_batch_mode(args):
+
+def run_batch_mode(args, explicit_args):
     """
     Reads YAML and spawns subprocesses for each experiment
     """
@@ -89,7 +100,7 @@ def run_batch_mode(args):
             exp_name = exp.get('name', f'exp_{idx}')
 
             if exp.get('skip', False):
-                print(f"Skipping {exp_name}...")
+                print(f'Skipping {exp_name}...')
                 continue
 
             # Merge arguments. Priority: Experiment > Defaults
@@ -106,6 +117,9 @@ def run_batch_mode(args):
             run_config['nn_name'] = args.nn_name
             run_config['exp_name'] = exp_name
             run_config['config_name'] = args.config_name
+
+            # Override config args with CLI
+            run_config |= explicit_args
 
             # Compose CLI command
             # Call THIS script again, but in --single_run mode
@@ -152,9 +166,9 @@ def run_worker_mode(args):
 
 
 if __name__ == '__main__':
-    args = parse_args()
+    args, explicit_args = parse_args()
 
     if args.single_run:
         run_worker_mode(args)
     else:
-        run_batch_mode(args)
+        run_batch_mode(args, explicit_args)
