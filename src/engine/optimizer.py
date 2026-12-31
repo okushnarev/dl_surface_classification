@@ -32,6 +32,18 @@ def add_optimizer_args(parent_parser: argparse.ArgumentParser):
 
     group.add_argument('--epochs', type=int, default=15)
     group.add_argument('--seq_len', type=int, default=None)
+    group.add_argument(
+        '--min-seq-len',
+        type=int,
+        default=None,
+        help='Set when optimizing sequence lenth. Overriden by --seg_len',
+    )
+    group.add_argument(
+        '--max-seq-len',
+        type=int,
+        default=None,
+        help='Set when optimizing sequence lenth. Overriden by --seg_len',
+    )
     group.add_argument('--val_size', type=float, default=0.2)
     group.add_argument('--batch_size', type=int, default=32768)
     group.add_argument('--num_workers', type=int, default=2)
@@ -137,7 +149,7 @@ def generic_objective(
     create_seq_func: Callable,
     input_dim: int,
     num_classes: int,
-    sequence_length: int | None,
+    sequence_length: int | tuple[int, int] | None,
     epochs: int,
     starting_batch_size: int,
     num_workers: int,
@@ -160,14 +172,17 @@ def generic_objective(
     model_kwargs = get_params_func(trial)
 
     # Check for set seq_len
-    if sequence_length is None:
-        if 'seq_len' in model_kwargs:
-            sequence_length = model_kwargs['seq_len']
-        else:
+    if isinstance(sequence_length, tuple):
+        if (_l := len(sequence_length)) > 2:
+            raise ValueError(f'Sequence length tuple should be of size 2 (min and max value). Now {_l}')
+        sequence_length = trial.suggest_int('seq_len', *sequence_length, log=True)
+    elif sequence_length is None:
+        if 'seq_len' not in model_kwargs:
             raise ValueError(
                 'No sequence length passed for dataset construction. '
                 "Either pass seq_len via config or model's `get_optuna_params` method"
             )
+        sequence_length = model_kwargs['seq_len']
 
     # Check if the model accepts std_kwargs and update model_kwargs
     std_kwargs = dict(
@@ -275,6 +290,13 @@ def run_optimization(args):
         load_if_exists=args.resume,
     )
 
+    if args.seq_len:
+        seq_len = args.seq_len
+    elif args.min_seq_len and args.max_seq_len:
+        seq_len = (args.min_seq_len, args.max_seq_len)
+    else:
+        seq_len = None
+
     study.optimize(
         partial(
             generic_objective,
@@ -284,7 +306,7 @@ def run_optimization(args):
             create_seq_func=create_seq_func,
             input_dim=len(feature_cols),
             num_classes=num_classes,
-            sequence_length=args.seq_len,
+            sequence_length=seq_len,
             epochs=args.epochs,
             starting_batch_size=args.batch_size,
             num_workers=args.num_workers,
