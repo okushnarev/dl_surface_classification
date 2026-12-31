@@ -3337,7 +3337,6 @@ class SmartExperimentSplitter:
         self.report_dir.mkdir(parents=True, exist_ok=True)
         metric_names = ['mmd2', 'mean_ks', 'acf_distance', 'psd_distance']
         if self._plot_backend == 'plotly':
-            import plotly.graph_objects as go
             from plotly.subplots import make_subplots
 
             fig = make_subplots(rows=4, cols=1, shared_xaxes=True, subplot_titles=metric_names)
