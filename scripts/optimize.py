@@ -9,8 +9,8 @@ import yaml
 project_root = Path(__file__).resolve().parent.parent
 sys.path.append(str(project_root))
 
-from src.utils.paths import ProjectPaths
 from src.engine.optimizer import add_optimizer_args, run_optimization
+from src.utils.paths import ProjectPaths
 
 
 def parse_args():
@@ -37,10 +37,7 @@ def parse_args():
         parser.add_argument('--dataset', type=str, default='belyaev_kushnarev')
 
     args = parser.parse_args()
-    explicit_args = {
-        k: v for k, v in vars(args).items()
-        if v != parser.get_default(k)
-    }
+    explicit_args = {k: v for k, v in vars(args).items() if v != parser.get_default(k)}
     return args, explicit_args
 
 

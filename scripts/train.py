@@ -10,8 +10,8 @@ import yaml
 project_root = Path(__file__).resolve().parent.parent
 sys.path.append(str(project_root))
 
-from src.utils.paths import ProjectPaths
 from src.engine.trainer import add_trainer_args, train_model
+from src.utils.paths import ProjectPaths
 
 
 def parse_args():
