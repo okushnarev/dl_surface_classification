@@ -204,17 +204,8 @@ def run_optimization(args):
 
     # Locate and load the proxy data
     data_dir = ProjectPaths.get_processed_data_dir(args.dataset)
-    df_proxy = pd.read_csv(data_dir / 'proxy.csv')
-
-    # Split proxy in train test
-    df_train, df_val = chunk_split(
-        df_proxy,
-        group_cols=group_cols,
-        target_col=target_col,
-        # kwargs
-        test_size=args.val_size,
-        random_state=args.seed,
-    )
+    df_train = pd.read_csv(data_dir / 'proxy.csv')
+    df_val = pd.read_csv(data_dir / 'val.csv')
 
     # Encode labels
     label_encoder = LabelEncoder()
