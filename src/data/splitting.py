@@ -2308,7 +2308,11 @@ class SmartExperimentSplitter:
             from plotly.subplots import make_subplots
 
             self.logger.info('Writing Plotly diagnostic reports')
-            fig = go.Figure()
+            fig = go.Figure(
+                layout=dict(
+                    template='plotly_white',
+                ),
+            )
             fig.add_bar(name='Actual', x=split_report['split'], y=split_report['share'])
             fig.add_bar(name='Target', x=split_report['split'], y=split_report['target_share'])
             fig.update_layout(
@@ -3351,7 +3355,11 @@ class SmartExperimentSplitter:
                 if metric == 'mmd2':
                     fig.add_hline(y=mmd_limit, line_dash='dash', row=row, col=1)
             fig.update_xaxes(title_text='Requested proxy fraction (%)', row=4, col=1)
-            fig.update_layout(title='Proxy quality versus proxy size', height=900)
+            fig.update_layout(
+                title='Proxy quality versus proxy size',
+                height=900,
+                template='plotly_white',
+            )
             fig.write_html(self.report_dir / 'proxy_quality.html', include_plotlyjs='cdn')
             return
 
@@ -3570,7 +3578,11 @@ class SmartExperimentSplitter:
             import plotly.graph_objects as go
 
             bins = ['0-1', '2-3', '4-7', '8+']
-            fig = go.Figure()
+            fig = go.Figure(
+                layout=dict(
+                    template='plotly_white',
+                ),
+            )
             for split in ('val', 'test'):
                 subset = summary.loc[summary['split'] == split].set_index('distance_bin')
                 means = subset['mean'].reindex(bins)
