@@ -45,7 +45,7 @@ def add_optimizer_args(parent_parser: argparse.ArgumentParser):
 
 def _execute_trial_loop(
     trial: optuna.Trial,
-    model: torch.Module,
+    model: nn.Module,
     train_dataset: Dataset,
     val_dataset: Dataset,
     epochs: int,
