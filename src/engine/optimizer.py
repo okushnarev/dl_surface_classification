@@ -259,6 +259,10 @@ def run_optimization(args):
     name = args.exp_name if args.exp_name else f'{args.filter}_{args.feature_set}'
     optuna_log_dir = ProjectPaths.get_optuna_log_dir(args.nn_name, args.config_name)
     storage_db = f'sqlite:///{optuna_log_dir}/{name}.db'
+    if not args.resume:
+        print(f'Optuna study already exists and --resume flag is not set. Removing study file')
+        (optuna_log_dir / f'{name}.db').unlink(missing_ok=True)
+
     study = optuna.create_study(
         direction='minimize',
         pruner=optuna.pruners.HyperbandPruner(
