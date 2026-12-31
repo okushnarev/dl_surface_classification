@@ -1778,7 +1778,7 @@ class SmartExperimentSplitter:
         def add_strata(codes: np.ndarray, n_strata: int, tolerance: float, prefix: str) -> None:
             for stratum in range(n_strata):
                 positions = np.flatnonzero(codes == stratum)
-                total = int(round(self.n_segments[positions].sum()))
+                total = round(self.n_segments[positions].sum())
                 for split in range(self.n_splits):
                     target = self.ratios[split] * total
                     lower = int(np.ceil(target - tolerance * total - 1e-9))
@@ -1786,7 +1786,7 @@ class SmartExperimentSplitter:
                     expression = sum(int(self.n_segments[b]) * x[b][split] for b in positions)
                     model.Add(expression >= lower)
                     model.Add(expression <= upper)
-                    target_scaled = int(round(target * scale))
+                    target_scaled = round(target * scale)
                     abs_dev = model.NewIntVar(0, max(1, total * scale), f'abs_{prefix}_{stratum}_{split}')
                     model.AddAbsEquality(abs_dev, expression * scale - target_scaled)
                     normalized = model.NewIntVar(0, scale + 1, f'norm_{prefix}_{stratum}_{split}')
@@ -2913,7 +2913,7 @@ class SmartExperimentSplitter:
 
     def _proxy_budget(self, class_size: int, fraction: float, floor_c: int) -> int:
         """Calculate the requested per-class proxy segment budget."""
-        return min(class_size, max(1, floor_c, int(round(fraction * class_size))))
+        return min(class_size, max(1, floor_c, round(fraction * class_size)))
 
     def _proxy_experiment_cap(
         self,
