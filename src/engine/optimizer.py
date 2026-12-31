@@ -15,6 +15,7 @@ from torch import nn
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.utils.data import DataLoader, Dataset, TensorDataset
+from tqdm.auto import tqdm
 
 from src.data.processing import create_sequences
 from src.models.factory import get_model_components
@@ -87,7 +88,7 @@ def _execute_trial_loop(
 
         val_loss = np.inf
 
-        for epoch in range(epochs):
+        for epoch in tqdm(range(epochs), desc=f'Trial {trial.number}'):
             # Training
             model.train()
             train_loss = 0
