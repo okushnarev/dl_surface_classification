@@ -1,6 +1,7 @@
 import argparse
 import inspect
 import json
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 
@@ -15,7 +16,7 @@ from torch.optim import AdamW
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.utils.data import DataLoader, Dataset, TensorDataset
 
-from src.data.processing import chunk_split, create_sequences
+from src.data.processing import create_sequences
 from src.models.factory import get_model_components
 from src.utils.paths import ProjectPaths
 from src.utils.seed import seed_everything, seed_worker
