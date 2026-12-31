@@ -10,11 +10,10 @@ import pandas as pd
 import torch
 import torch.nn as nn
 from accelerate import find_executable_batch_size
-from optuna import Trial
 from sklearn.preprocessing import LabelEncoder, StandardScaler
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import ReduceLROnPlateau
-from torch.utils.data import DataLoader, TensorDataset
+from torch.utils.data import DataLoader, TensorDataset, Dataset
 
 from src.data.processing import chunk_split, create_sequences
 from src.models.factory import get_model_components
@@ -40,20 +39,21 @@ def add_optimizer_args(parent_parser: argparse.ArgumentParser):
     group.add_argument('--use_cuda', action='store_true')
     group.add_argument('--resume', action='store_true')
 
-
     return parent_parser
 
 
-def _execute_trial_loop(trial: Trial,
-                        model,
-                        train_dataset,
-                        val_dataset,
-                        epochs,
-                        starting_batch_size,
-                        lr,
-                        weight_decay,
-                        num_workers,
-                        device):
+def _execute_trial_loop(
+    trial: optuna.Trial,
+    model: torch.Module,
+    train_dataset: Dataset,
+    val_dataset: Dataset,
+    epochs: int,
+    starting_batch_size: int,
+    lr: float,
+    weight_decay: float,
+    num_workers: int,
+    device: str,
+):
     """
     Internal execution loop specifically for Optuna trials
     Handles forward passes, backprop, pruning, and reporting
@@ -127,8 +127,19 @@ def _execute_trial_loop(trial: Trial,
     return train_loop()
 
 
-def generic_objective(trial, net_name, train_dataset, val_dataset, input_dim, num_classes, sequence_length, epochs,
-                      starting_batch_size, num_workers, device):
+def generic_objective(
+    trial: optuna.Trial,
+    net_name: str,
+    train_dataset: Dataset,
+    val_dataset: Dataset,
+    input_dim: int,
+    num_classes: int,
+    sequence_length: int,
+    epochs: int,
+    starting_batch_size: int,
+    num_workers: int,
+    device: str,
+):
     """
     The universal objective function used by Optuna
     Constructs the specific model using the Factory and runs the optimization loop
@@ -169,7 +180,7 @@ def generic_objective(trial, net_name, train_dataset, val_dataset, input_dim, nu
         lr=lr,
         weight_decay=weight_decay,
         num_workers=num_workers,
-        device=device
+        device=device,
     )
 
     return loss
@@ -223,14 +234,8 @@ def run_optimization(args):
     print(f'Created {len(X_train)} train and {len(X_val)} val sequences for optimization.')
 
     # Convert to PyTorch TensorDataset
-    train_dataset = TensorDataset(
-        torch.tensor(X_train, dtype=torch.bfloat16),
-        torch.tensor(y_train, dtype=torch.long)
-    )
-    val_dataset = TensorDataset(
-        torch.tensor(X_val, dtype=torch.bfloat16),
-        torch.tensor(y_val, dtype=torch.long)
-    )
+    train_dataset = TensorDataset(torch.tensor(X_train, dtype=torch.bfloat16), torch.tensor(y_train, dtype=torch.long))
+    val_dataset = TensorDataset(torch.tensor(X_val, dtype=torch.bfloat16), torch.tensor(y_val, dtype=torch.long))
 
     # Initialize and run the Optuna study
     name = args.exp_name if args.exp_name else f'{args.filter}_{args.feature_set}'
@@ -274,7 +279,7 @@ def run_optimization(args):
     for param, val in trial.params.items():
         if 'pow' in param:
             name = param.replace('_pow', '')
-            best_params_processed[name] = 2 ** val
+            best_params_processed[name] = 2**val
         else:
             best_params_processed[param] = val
 
@@ -283,7 +288,7 @@ def run_optimization(args):
     # Prepare result dictionary
     res = {
         'params': best_params_processed,
-        'loss':   trial.value,
+        'loss': trial.value,
     }
 
     # Save path
