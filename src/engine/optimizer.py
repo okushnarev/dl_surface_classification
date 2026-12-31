@@ -30,7 +30,7 @@ def add_optimizer_args(parent_parser: argparse.ArgumentParser):
     group.add_argument('--exp_name', type=str, default=None, help='Experiment name')
 
     group.add_argument('--epochs', type=int, default=15)
-    group.add_argument('--seq_len', type=int, default=10)
+    group.add_argument('--seq_len', type=int, default=None)
     group.add_argument('--val_size', type=float, default=0.2)
     group.add_argument('--batch_size', type=int, default=32768)
     group.add_argument('--num_workers', type=int, default=2)
@@ -131,11 +131,12 @@ def _execute_trial_loop(
 def generic_objective(
     trial: optuna.Trial,
     net_name: str,
-    train_dataset: Dataset,
-    val_dataset: Dataset,
+    train_df: pd.DataFrame,
+    val_df: pd.DataFrame,
+    create_seq_func: Callable,
     input_dim: int,
     num_classes: int,
-    sequence_length: int,
+    sequence_length: int | None,
     epochs: int,
     starting_batch_size: int,
     num_workers: int,
@@ -156,6 +157,17 @@ def generic_objective(
 
     # Optuna model params
     model_kwargs = get_params_func(trial)
+
+    # Check for set seq_len
+    if sequence_length is None:
+        if 'seq_len' in model_kwargs:
+            sequence_length = model_kwargs['seq_len']
+        else:
+            raise ValueError(
+                'No sequence length passed for dataset construction. '
+                "Either pass seq_len via config or model's `get_optuna_params` method"
+            )
+
     # Check if the model accepts std_kwargs and update model_kwargs
     std_kwargs = dict(
         input_dim=input_dim,
@@ -169,6 +181,21 @@ def generic_objective(
 
     # Create model
     model = ModelClass(**model_kwargs).to(device, dtype=torch.bfloat16)
+
+    # Create datasets
+    X_train, y_train = create_seq_func(
+        df=train_df,
+        sequence_length=sequence_length,
+    )
+    X_val, y_val = create_seq_func(
+        df=val_df,
+        sequence_length=sequence_length,
+    )
+    print(f'Created {len(X_train)} train and {len(X_val)} val sequences for optimization.')
+
+    # Convert to PyTorch TensorDataset
+    train_dataset = TensorDataset(torch.tensor(X_train, dtype=torch.bfloat16), torch.tensor(y_train, dtype=torch.long))
+    val_dataset = TensorDataset(torch.tensor(X_val, dtype=torch.bfloat16), torch.tensor(y_val, dtype=torch.long))
 
     # Run the execution loop
     loss = _execute_trial_loop(
@@ -220,14 +247,13 @@ def run_optimization(args):
     df_train[feature_cols] = scaler.fit_transform(df_train[feature_cols])
     df_val[feature_cols] = scaler.transform(df_val[feature_cols])
 
-    # Generate sequences for the model
-    X_train, y_train = create_sequences(df_train, group_cols, feature_cols, target_col, args.seq_len)
-    X_val, y_val = create_sequences(df_val, group_cols, feature_cols, target_col, args.seq_len)
-    print(f'Created {len(X_train)} train and {len(X_val)} val sequences for optimization.')
-
-    # Convert to PyTorch TensorDataset
-    train_dataset = TensorDataset(torch.tensor(X_train, dtype=torch.bfloat16), torch.tensor(y_train, dtype=torch.long))
-    val_dataset = TensorDataset(torch.tensor(X_val, dtype=torch.bfloat16), torch.tensor(y_val, dtype=torch.long))
+    # Prepare sequence generating function
+    create_seq_func = partial(
+        create_sequences,
+        group_cols=group_cols,
+        feature_cols=feature_cols,
+        target_col=target_col,
+    )
 
     # Initialize and run the Optuna study
     name = args.exp_name if args.exp_name else f'{args.filter}_{args.feature_set}'
@@ -248,8 +274,9 @@ def run_optimization(args):
         partial(
             generic_objective,
             net_name=args.nn_name,
-            train_dataset=train_dataset,
-            val_dataset=val_dataset,
+            train_df=df_train,
+            val_df=df_val,
+            create_seq_func=create_seq_func,
             input_dim=len(feature_cols),
             num_classes=num_classes,
             sequence_length=args.seq_len,
