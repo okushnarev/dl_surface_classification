@@ -3315,7 +3315,7 @@ class SmartExperimentSplitter:
             }
         )
         metrics = {
-            'proxy_segments': int(len(positions)),
+            'proxy_segments': len(positions),
             'proxy_weighted_segments': float(total_weight),
             'proxy_rows': int(len(positions) * self.seg_sz),
             'actual_fraction': float(len(positions) / len(self.proxy_train_segment_ids_)),
